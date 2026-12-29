@@ -43,14 +43,14 @@ All targets require **8MB flash** minimum (the firmware is ~2MB, and 8MB allows 
 
 ### Browser Install (Easiest)
 
-Visit the [web installer](https://samsoeapp.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB.
+Visit the [web installer](https://netmindz.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB.
 
 ### Build from Source
 
 **Prerequisites:** [PlatformIO](https://platformio.org/) 6.2 or later (CLI or IDE)
 
 ```bash
-git clone https://github.com/samsoeapp/matter_wifi_wled.git
+git clone https://github.com/netmindz/matter_wifi_wled.git
 cd matter_wifi_wled
 pio run -e esp32s3        # ESP32-S3 with 8MB flash (default)
 # or: pio run -e esp32    # Classic ESP32 with 8MB flash
