@@ -68,6 +68,7 @@ void ConfigStore::save() {
     prefs.putString(key, lights[i].mac);
   }
 
+  savePresets();
   prefs.end();
   ESP_LOGI("Config", "Saved %d lights to NVS", lightCount);
 }
@@ -107,11 +108,60 @@ void ConfigStore::load() {
     lights[i].active = true;
   }
 
+  loadPresets();
   prefs.end();
   ESP_LOGI("Config", "Loaded %d lights from NVS", lightCount);
 }
 
+// Both are called with prefs open
+void ConfigStore::savePresets() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (uint8_t i = 0; i < presetCount; i++) {
+    JsonObject p = arr.add<JsonObject>();
+    p["l"] = presets[i].light;
+    p["id"] = presets[i].presetId;
+    p["ep"] = presets[i].endpointId;
+    p["n"] = presets[i].name;
+  }
+  String json;
+  serializeJson(doc, json);
+  prefs.putString("presets", json);
+  prefs.putUShort("presetNextEp", nextPresetEndpoint);
+}
+
+void ConfigStore::loadPresets() {
+  presetCount = 0;
+  nextPresetEndpoint = prefs.getUShort("presetNextEp", PRESET_ENDPOINT_BASE);
+  if (nextPresetEndpoint < PRESET_ENDPOINT_BASE) nextPresetEndpoint = PRESET_ENDPOINT_BASE;
+
+  JsonDocument doc;
+  if (deserializeJson(doc, prefs.getString("presets", "[]"))) return;
+  for (JsonObjectConst p : doc.as<JsonArrayConst>()) {
+    if (presetCount >= MAX_PRESETS) break;
+    PresetConfig& cfg = presets[presetCount];
+    cfg.light = p["l"] | 0;
+    cfg.presetId = p["id"] | 0;
+    cfg.endpointId = p["ep"] | 0;
+    strlcpy(cfg.name, p["n"] | "Preset", sizeof(cfg.name));
+    if (cfg.light >= lightCount || cfg.presetId == 0) continue;
+    if (!validPresetEndpoint(cfg.endpointId)) continue;
+    presetCount++;
+  }
+}
+
+// An ID that was handed out before and isn't used by an earlier preset
+bool ConfigStore::validPresetEndpoint(uint16_t id) const {
+  if (id < PRESET_ENDPOINT_BASE || id >= nextPresetEndpoint) return false;
+  for (uint8_t i = 0; i < presetCount; i++) {
+    if (presets[i].endpointId == id) return false;
+  }
+  return true;
+}
+
 void ConfigStore::toJson(JsonDocument& doc) const {
+  doc["maxPresets"] = MAX_PRESETS;
+
   // Lights
   JsonArray arr = doc["lights"].to<JsonArray>();
   for (uint8_t i = 0; i < lightCount; i++) {
@@ -121,6 +171,15 @@ void ConfigStore::toJson(JsonDocument& doc) const {
     light["wledHost"] = lights[i].wledHost;
     light["wledPort"] = lights[i].wledPort;
     light["mac"] = lights[i].mac;
+
+    JsonArray pArr = light["presets"].to<JsonArray>();
+    for (uint8_t k = 0; k < presetCount; k++) {
+      if (presets[k].light != i) continue;
+      JsonObject p = pArr.add<JsonObject>();
+      p["id"] = presets[k].presetId;
+      p["name"] = presets[k].name;
+      p["ep"] = presets[k].endpointId;
+    }
   }
 }
 
@@ -141,6 +200,7 @@ bool ConfigStore::fromJson(const JsonDocument& doc) {
   }
 
   uint8_t count = 0;
+  presetCount = 0;
 
   for (JsonObjectConst light : arr) {
     if (count >= MAX_LIGHTS) break;
@@ -162,6 +222,22 @@ bool ConfigStore::fromJson(const JsonDocument& doc) {
     const char* mac = light["mac"] | "";
     strlcpy(cfg.mac, mac, sizeof(cfg.mac));
 
+    for (JsonObjectConst p : light["presets"].as<JsonArrayConst>()) {
+      if (presetCount >= MAX_PRESETS) break;
+      int id = p["id"] | 0;
+      if (id < 1 || id > 250) continue;
+
+      PresetConfig& pc = presets[presetCount];
+      pc.light = count;
+      pc.presetId = static_cast<uint8_t>(id);
+      strlcpy(pc.name, p["name"] | "Preset", sizeof(pc.name));
+
+      // Keep the endpoint of a known preset, hand out a fresh one otherwise
+      uint16_t ep = p["ep"] | 0;
+      pc.endpointId = validPresetEndpoint(ep) ? ep : nextPresetEndpoint++;
+      presetCount++;
+    }
+
     count++;
   }
 
@@ -182,6 +258,9 @@ void ConfigStore::factoryReset() {
 
   lightCount = 0;
   memset(lights, 0, sizeof(lights));
+  presetCount = 0;
+  memset(presets, 0, sizeof(presets));
+  nextPresetEndpoint = PRESET_ENDPOINT_BASE;
 
   ESP_LOGI("Config", "Factory reset complete");
 }

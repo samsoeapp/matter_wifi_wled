@@ -39,8 +39,31 @@ bool matterIsCommissioned();
 // Get the current state of a light (set by Matter commands)
 const LightState& matterGetLightState(uint8_t index);
 
-// Report a state change back to the Matter fabric (e.g. from web UI)
-void matterReportState(uint8_t index, const LightState& state);
+// Report the state read from a WLED device to the Matter fabric. Only pushes
+// what changed, unless force is set. Call from the Arduino loop only.
+// state.brightness is the level (1-254), also when the light is off.
+void matterReportState(uint8_t index, const LightState& state, bool force);
+
+// Fetch a settled preset command for a light. presetId is the WLED preset to
+// activate, or to leave when on is false. Returns false when there is none.
+bool matterTakePresetCommand(uint8_t light, uint8_t& presetId, bool& on);
+
+// True while a preset command for this light waits to be fetched
+bool matterPresetPending(uint8_t light);
+
+// Report which preset / playlist is active on a WLED device (-1: none).
+// Call from the Arduino loop only.
+void matterReportPreset(uint8_t light, bool powerOn, int preset, int playlist);
+
+// True when the light configuration changed and a restart is needed
+bool matterRestartNeeded();
+
+// True while a Matter command for this light is still waiting to be applied
+bool matterHasPending(uint8_t index);
+
+// Incremented for every applied Matter command / color command
+uint32_t matterCommandSeq(uint8_t index);
+uint32_t matterColorSeq(uint8_t index);
 
 // Signal that light config has changed (requires restart)
 void matterReconfigure();

@@ -7,6 +7,7 @@
  * 3. Presents each WLED device as a Matter Extended Color Light
  *    (compatible with Apple Home, Google Home, Amazon Alexa)
  * 4. Sends color/brightness commands to WLED devices via their JSON API
+ * 5. Polls the WLED devices so that changes made there show up in Matter
  *
  * Architecture:
  *   Apple Home / Google Home / Alexa
@@ -27,8 +28,8 @@
 #include "matter_manager.h"
 #include "log_buffer.h"
 
-// WLED update rate: 2Hz
-static const unsigned long WLED_UPDATE_INTERVAL_MS = 500;
+// How often to check for commands to send and devices to poll
+static const unsigned long WLED_UPDATE_INTERVAL_MS = 100;
 static unsigned long lastWledUpdate = 0;
 
 void setup() {
@@ -85,7 +86,7 @@ void loop() {
   // Process Matter state changes
   matterLoop();
 
-  // Update WLED devices at fixed rate (~2Hz)
+  // Exchange state with the WLED devices at a fixed rate
   unsigned long now = millis();
   if (now - lastWledUpdate >= WLED_UPDATE_INTERVAL_MS) {
     lastWledUpdate = now;
@@ -120,6 +121,9 @@ void loop() {
 
       // Update WLED devices
       wledOutput.update(&configStore.getLight(0), states, count);
+
+      // Pick up changes made in WLED itself
+      wledOutput.poll(&configStore.getLight(0), count);
     }
   }
 }

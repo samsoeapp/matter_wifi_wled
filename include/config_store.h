@@ -15,6 +15,15 @@
   #define MAX_LIGHTS 16
 #endif
 
+// WLED presets exposed as switches, all lights together. Every one is a Matter
+// endpoint and costs RAM.
+#ifndef MAX_PRESETS
+  #define MAX_PRESETS 8
+#endif
+
+// Preset endpoints get their own ID range, so adding lights never shifts them
+static const uint16_t PRESET_ENDPOINT_BASE = 1000;
+
 enum LightType : uint8_t {
   LIGHT_TYPE_RGB  = 3,
   LIGHT_TYPE_RGBW = 4,
@@ -27,6 +36,14 @@ struct LightConfig {
   char     wledHost[64];    // IP address or hostname of WLED device
   uint16_t wledPort;        // HTTP port (default 80)
   char     mac[18];         // MAC address of WLED device (e.g. "AA:BB:CC:DD:EE:FF")
+};
+
+// A WLED preset that is exposed as an on/off switch
+struct PresetConfig {
+  uint8_t  light;           // index of the light it belongs to
+  uint8_t  presetId;        // WLED preset ID (1-250)
+  uint16_t endpointId;      // Matter endpoint ID, never reused
+  char     name[33];
 };
 
 // Current state of a light (set by Matter, read by WLED output)
@@ -62,6 +79,11 @@ public:
   const LightConfig& getLight(uint8_t index) const { return lights[index]; }
   LightConfig& getLightMut(uint8_t index) { return lights[index]; }
 
+  // Presets exposed as switches
+  uint8_t getPresetCount() const { return presetCount; }
+  const PresetConfig& getPreset(uint8_t index) const { return presets[index]; }
+  uint16_t getNextPresetEndpoint() const { return nextPresetEndpoint; }
+
   // Add a light with defaults, returns index or -1 if full
   int addLight(const char* name, LightType type, const char* wledHost, uint16_t wledPort = 80);
 
@@ -90,6 +112,14 @@ private:
   Preferences prefs;
   uint8_t lightCount = 0;
   LightConfig lights[MAX_LIGHTS] = {};
+
+  uint8_t presetCount = 0;
+  PresetConfig presets[MAX_PRESETS] = {};
+  uint16_t nextPresetEndpoint = PRESET_ENDPOINT_BASE;
+
+  void savePresets();
+  void loadPresets();
+  bool validPresetEndpoint(uint16_t id) const;
 };
 
 extern ConfigStore configStore;

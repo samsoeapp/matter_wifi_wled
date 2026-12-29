@@ -21,6 +21,7 @@
 #include "wled_output.h"
 #include "wled_discovery.h"
 #include "matter_manager.h"
+#include "http_json_reader.h"
 
 #include <WiFi.h>
 #include <DNSServer.h>
@@ -284,6 +285,20 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
   </div>
 </div>
 
+<!-- Presets Modal -->
+<div class="modal" id="presetModal">
+  <div class="modal-content" style="max-height:85vh;overflow-y:auto">
+    <div class="modal-title" id="presetTitle">Presets</div>
+    <p style="color:#aaa;font-size:0.9em;margin-bottom:12px">Selected presets appear as switches in your smart home app. Switching one off turns the light off.</p>
+    <div id="presetList"></div>
+    <div id="presetCount" style="color:#aaa;font-size:0.85em;margin-top:8px"></div>
+    <div class="modal-actions">
+      <button class="btn" style="background:#444" onclick="closePresets()">Cancel</button>
+      <button class="btn btn-primary" id="presetSave" onclick="savePresets()">Save</button>
+    </div>
+  </div>
+</div>
+
 <!-- Add/Edit Light Modal -->
 <div class="modal" id="lightModal">
   <div class="modal-content">
@@ -425,6 +440,7 @@ function renderLights() {
         <div class="light-detail">${escHtml(l.wledHost || '(not set)')}:${l.wledPort || 80}</div>
       </div>
       <div>
+        <button class="btn btn-sm" style="background:#0f3460" onclick="showPresets(${i})">Presets${(l.presets || []).length ? ' (' + l.presets.length + ')' : ''}</button>
         <button class="btn btn-sm" style="background:#0f3460" onclick="editLight(${i})">Edit</button>
         <button class="btn btn-danger btn-sm" onclick="deleteLight(${i})">Del</button>
       </div>
@@ -540,33 +556,135 @@ async function saveLight() {
     if (!light.mac && config.lights[idx].mac) {
       light.mac = config.lights[idx].mac;
     }
+    light.presets = config.lights[idx].presets || [];
     config.lights[idx] = light;
   } else {
     config.lights.push(light);
   }
 
   closeModal();
-  await postConfig();
+  if (await postConfig()) restartDevice(RESTART_QUESTION);
   renderLights();
 }
 
 async function deleteLight(i) {
   if (!confirm('Delete "' + config.lights[i].name + '"?')) return;
   config.lights.splice(i, 1);
-  await postConfig();
+  if (await postConfig()) restartDevice(RESTART_QUESTION);
   renderLights();
 }
 
+const RESTART_QUESTION = 'Saved. The bridge must restart before this works. Restart now?';
+
 async function postConfig() {
   try {
-    await fetch('/api/config', {
+    const r = await fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config)
+      body: JSON.stringify({ lights: config.lights })
     });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    await loadConfig();  // picks up the endpoint IDs given to new presets
   } catch(e) {
     alert('Failed to save configuration');
+    return false;
   }
+  return true;
+}
+
+// ---- Presets as switches ----
+let presetLight = -1;
+let presetRows = [];
+
+async function showPresets(i) {
+  presetLight = i;
+  presetRows = [];
+  const l = config.lights[i];
+  const list = document.getElementById('presetList');
+  document.getElementById('presetTitle').textContent = 'Presets of ' + l.name;
+  document.getElementById('presetCount').textContent = '';
+  document.getElementById('presetSave').disabled = true;
+  list.innerHTML = '<div class="discover-status"><span class="spinner"></span> Reading presets from WLED...</div>';
+  document.getElementById('presetModal').classList.add('active');
+
+  try {
+    const r = await fetch('/api/wled/presets?light=' + i);
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
+    if (presetLight !== i) return;  // closed or reopened meanwhile
+
+    const chosen = l.presets || [];
+    presetRows = data.presets.map(p => {
+      const c = chosen.find(x => x.id === p.id);
+      return { id: p.id, wledName: p.name, on: !!c, name: c ? c.name : p.name.slice(0, 32), ep: c ? c.ep : 0 };
+    });
+    // Keep selected presets that no longer exist in WLED visible
+    chosen.filter(c => !presetRows.some(p => p.id === c.id)).forEach(c =>
+      presetRows.push({ id: c.id, wledName: c.name + ' (not in WLED)', on: true, name: c.name, ep: c.ep }));
+    renderPresets();
+  } catch(e) {
+    if (presetLight === i) {
+      list.innerHTML = '<div class="discover-status" style="color:#e74c3c">Could not read presets: ' + escHtml(e.message) + '</div>';
+    }
+  }
+}
+
+function renderPresets() {
+  const list = document.getElementById('presetList');
+  list.textContent = '';
+  if (presetRows.length === 0) {
+    list.innerHTML = '<div class="discover-status">This WLED has no presets yet. Save one in WLED first.</div>';
+  }
+  presetRows.forEach(p => {
+    const row = document.createElement('div');
+    row.style.cssText = 'padding:8px 0;border-bottom:1px solid #0f3460';
+    const label = document.createElement('label');
+    label.style.cssText = 'display:flex;align-items:center;gap:8px;margin:0;color:#eee;cursor:pointer';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = p.on;
+    box.style.width = 'auto';
+    const text = document.createElement('span');
+    text.textContent = p.id + ': ' + p.wledName;
+    label.append(box, text);
+    const name = document.createElement('input');
+    name.type = 'text';
+    name.maxLength = 32;
+    name.value = p.name;
+    name.setAttribute('aria-label', 'Name in smart home app');
+    name.style.marginTop = '6px';
+    name.style.display = p.on ? '' : 'none';
+    name.oninput = () => { p.name = name.value; };
+    box.onchange = () => {
+      p.on = box.checked;
+      name.style.display = p.on ? '' : 'none';
+      updatePresetCount();
+    };
+    row.append(label, name);
+    list.append(row);
+  });
+  updatePresetCount();
+}
+
+function updatePresetCount() {
+  const others = config.lights.reduce((n, l, i) => n + (i === presetLight ? 0 : (l.presets || []).length), 0);
+  const total = others + presetRows.filter(p => p.on).length;
+  const max = config.maxPresets || 8;
+  document.getElementById('presetCount').textContent = total + ' of ' + max + ' used (all lights together)';
+  document.getElementById('presetSave').disabled = total > max;
+}
+
+function closePresets() {
+  presetLight = -1;
+  document.getElementById('presetModal').classList.remove('active');
+}
+
+async function savePresets() {
+  const l = config.lights[presetLight];
+  l.presets = presetRows.filter(p => p.on).map(p =>
+    ({ id: p.id, name: p.name.trim() || p.wledName.slice(0, 32), ep: p.ep }));
+  closePresets();
+  if (await postConfig()) restartDevice(RESTART_QUESTION);
 }
 
 async function saveWifi() {
@@ -606,8 +724,8 @@ async function matterReset() {
   }
 }
 
-async function restartDevice() {
-  if (!confirm('Restart the device?')) return;
+async function restartDevice(question) {
+  if (!confirm(question || 'Restart the device?')) return;
   try {
     await fetch('/api/restart', { method: 'POST' });
     document.getElementById('wifiStatus').textContent = 'Restarting...';
@@ -826,7 +944,7 @@ static String readRequestBody(httpd_req_t *req) {
   if (contentLen <= 0) return String();
 
   // Cap to a reasonable size to avoid OOM
-  if (contentLen > 4096) contentLen = 4096;
+  if (contentLen > 8192) contentLen = 8192;
 
   String body;
   body.reserve(contentLen);
@@ -966,6 +1084,62 @@ static esp_err_t handleWledDiscover(httpd_req_t *req) {
     obj["ledCount"] = dev.ledCount;
     obj["isRGBW"] = dev.isRGBW;
     obj["version"] = dev.version;
+  }
+
+  String json;
+  serializeJson(doc, json);
+  return sendJson(req, json);
+}
+
+// GET /api/wled/presets?light=<index> — names of the presets stored in a WLED
+static esp_err_t handleWledPresets(httpd_req_t *req) {
+  char query[32] = {};
+  char value[8] = {};
+  int index = -1;
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+      httpd_query_key_value(query, "light", value, sizeof(value)) == ESP_OK) {
+    index = atoi(value);
+  }
+  if (index < 0 || index >= configStore.getLightCount()) {
+    return sendJsonError(req, 400, "Unknown light");
+  }
+
+  LightConfig cfg = configStore.getLight(index);
+  char url[128];
+  snprintf(url, sizeof(url), "http://%s:%u/presets.json", cfg.wledHost, cfg.wledPort);
+
+  esp_http_client_config_t config = {};
+  config.url = url;
+  config.method = HTTP_METHOD_GET;
+  config.timeout_ms = 5000;
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (!client) return sendJsonError(req, 500, "Out of memory");
+
+  bool ok = false;
+  JsonDocument presets;
+  if (esp_http_client_open(client, 0) == ESP_OK &&
+      esp_http_client_fetch_headers(client) >= 0 &&
+      esp_http_client_get_status_code(client) == 200) {
+    JsonDocument filter;
+    filter["*"]["n"] = true;
+    HttpJsonReader reader(client);
+    ok = !deserializeJson(presets, reader, DeserializationOption::Filter(filter),
+                          DeserializationOption::NestingLimit(20));
+  }
+  esp_http_client_close(client);
+  esp_http_client_cleanup(client);
+  if (!ok) return sendJsonError(req, 500, "No valid answer from the WLED device");
+
+  JsonDocument doc;
+  JsonArray arr = doc["presets"].to<JsonArray>();
+  for (JsonPairConst kv : presets.as<JsonObjectConst>()) {
+    int id = atoi(kv.key().c_str());
+    if (id < 1 || id > 250) continue;
+    JsonObject p = arr.add<JsonObject>();
+    p["id"] = id;
+    const char* name = kv.value()["n"] | "";
+    if (name[0] != '\0') p["name"] = name;
+    else p["name"] = String("Preset ") + String(id);
   }
 
   String json;
@@ -1615,6 +1789,15 @@ static void setupRoutes() {
     .user_ctx  = nullptr
   };
   httpd_register_uri_handler(httpServer, &discoverUri);
+
+  // GET /api/wled/presets
+  static const httpd_uri_t wledPresetsUri = {
+    .uri       = "/api/wled/presets",
+    .method    = HTTP_GET,
+    .handler   = handleWledPresets,
+    .user_ctx  = nullptr
+  };
+  httpd_register_uri_handler(httpServer, &wledPresetsUri);
 
   // GET /api/config
   static const httpd_uri_t configGetUri = {

@@ -3,9 +3,8 @@
  *
  * Controls WLED devices via their JSON API over HTTP.
  * Each configured light maps to a WLED device on the network.
- * Sends HTTP POST to /json/state to set color, brightness, and on/off.
- *
- * Rate limited to ~2Hz per device to avoid flooding.
+ * Sends HTTP POST to /json/state to set color, brightness, and on/off, and
+ * polls the same endpoint so that changes made in WLED itself reach Matter.
  */
 
 #pragma once
@@ -23,10 +22,16 @@ public:
 
   /**
    * Update all WLED devices from light states.
-   * Called at a fixed rate from the main loop (~2Hz).
-   * Only sends updates for lights whose state has changed.
+   * Called at a fixed rate from the main loop.
+   * Only sends to lights that received a new Matter command.
    */
   void update(const LightConfig* lights, const LightState* states, uint8_t count);
+
+  /**
+   * Read back the state of at most one WLED device per call and report
+   * changes to Matter. Skips lights with an undelivered Matter command.
+   */
+  void poll(const LightConfig* lights, uint8_t count);
 
   /**
    * Stop all output and release resources.
@@ -41,23 +46,35 @@ public:
 private:
   bool initialized = false;
 
-  // Track last-sent state per light to avoid redundant HTTP calls
-  struct SentState {
-    bool     valid;       // true if we've sent at least once
-    bool     powerOn;
-    uint8_t  brightness;
-    uint8_t  red;
-    uint8_t  green;
-    uint8_t  blue;
-    uint8_t  white;
+  struct DeviceState {
+    uint32_t sentSeq;         // last delivered matterCommandSeq()
+    uint32_t sentColorSeq;    // last delivered matterColorSeq()
+    uint32_t sendErrors;      // consecutive failed sends
+    uint32_t pollErrors;      // consecutive failed polls
+    uint32_t nextSendMs;      // earliest next send (after a failure)
+    uint32_t nextPollMs;      // earliest next poll
+    uint32_t lastCommandMs;   // when a light command was last delivered
+    uint8_t  presetToSend;    // preset to activate, 0 if none
+    uint8_t  presetErrors;    // consecutive failed preset sends
+    bool     offToSend;       // the active preset was switched off
+    int16_t  activePreset;    // from the last poll, -1 if none
+    int16_t  activePlaylist;
+    bool     forceReport;     // push the next poll to Matter unconditionally
   };
-  SentState lastSent[MAX_LIGHTS] = {};
+  DeviceState devices[MAX_LIGHTS] = {};
+  uint8_t pollIndex = 0;
 
   // Send state to a single WLED device via HTTP POST
-  bool sendToWled(const LightConfig& cfg, const LightState& state);
+  bool sendToWled(const LightConfig& cfg, const LightState& state, bool withColor);
 
-  // Check if state has changed since last send
-  bool stateChanged(uint8_t index, const LightState& state) const;
+  // Send a JSON body to a single WLED device via HTTP POST
+  bool postToWled(const LightConfig& cfg, const char* payload, size_t length);
+
+  // Deliver a preset switched in Matter, once the light's own commands are out
+  void updatePreset(uint8_t index, const LightConfig& cfg);
+
+  // Read on/off, brightness, color and active preset from a single WLED device
+  bool readFromWled(const LightConfig& cfg, LightState& state, int& preset, int& playlist);
 };
 
 extern WledOutput wledOutput;

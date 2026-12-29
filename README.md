@@ -104,7 +104,7 @@ Endpoint IDs are deterministic and stable across reboots. When a WLED device is 
 | `src/web_ui.cpp` | esp_http_server, REST API, SSE event stream, captive portal, WiFi management |
 | `src/config_store.cpp` | NVS persistence for light configuration |
 | `src/wled_discovery.cpp` | mDNS discovery of WLED devices on the network |
-| `src/wled_output.cpp` | HTTP POST to WLED `/json/state` API |
+| `src/wled_output.cpp` | Sends state to and polls state from the WLED `/json/state` API |
 
 ### Build Scripts
 
@@ -121,6 +121,12 @@ Endpoint IDs are deterministic and stable across reboots. When a WLED device is 
 - **C++20 downgrade** — The Matter SDK's `TypeTraits.h` has broken C++23 syntax. CMakeLists.txt downgrades from `gnu++2b` to `gnu++20`.
 - **Native HTTP client** — Uses ESP-IDF's `esp_http_client` instead of Arduino's `HTTPClient` to avoid `ssl_client` linker errors in dual-framework mode.
 - **esp_netif for WiFi state** — After Matter starts, Arduino's `WiFi.status()` reports disconnected (state 254) even when connected. All WiFi state queries use `esp_netif` directly.
+
+## WLED Presets as Switches
+
+Click **Presets** next to a light in the web UI, select the presets you want and restart the bridge. Each one appears as an on/off switch in your smart home app (up to 8 in total). The switch is on while that preset or playlist is active in WLED. Switching it off turns the light off.
+
+WLED leaves a preset as soon as anything changes, including the brightness, so the switch then turns off while the light stays on.
 
 ## Matter Factory Reset
 

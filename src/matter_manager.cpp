@@ -45,6 +45,7 @@ static constexpr uint32_t MATTER_AT_CURRENT_X      = 0x0003;
 static constexpr uint32_t MATTER_AT_CURRENT_Y      = 0x0004;
 static constexpr uint32_t MATTER_AT_COLOR_TEMP     = 0x0007;
 static constexpr uint32_t MATTER_AT_COLOR_MODE     = 0x0008;
+static constexpr uint32_t MATTER_AT_ENH_COLOR_MODE = 0x4001;
 
 // ── Color mode values (Matter spec §3.2.7.10) ──────────────────────────────
 static constexpr uint8_t MATTER_CM_HS   = 0; // Hue/Saturation
@@ -137,11 +138,49 @@ struct PendingState {
   volatile bool    ctDirty;
   volatile uint16_t ct;
   volatile uint8_t colorMode;
+  volatile uint32_t firstChangeMs;  // first unapplied change
+  volatile uint32_t lastChangeMs;   // latest unapplied change
 };
 static PendingState pendingStates[MAX_LIGHTS] = {};
 
-// Syncing flag — suppresses re-entrant callbacks during WLED→Matter sync
-static bool mSyncing = false;
+static portMUX_TYPE pendingMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Presets as configured at boot. Later config changes need a restart.
+struct PresetState {
+  uint8_t  light;
+  uint8_t  presetId;
+  uint16_t endpointId;        // 0 if the endpoint couldn't be created
+  volatile bool     on;       // value of the Matter attribute
+  volatile bool     dirty;    // changed by a Matter command, not handled yet
+  bool     synced;            // the attribute was written at least once
+  volatile uint32_t order;    // to find the latest of several commands
+  volatile uint32_t changedMs;
+};
+static PresetState presetStates[MAX_PRESETS] = {};
+static uint8_t presetStateCount = 0;
+static uint32_t presetOrder = 0;
+
+// Counts applied Matter commands per light. The WLED output compares these with
+// what it last delivered to know whether there is anything to send.
+static volatile uint32_t commandSeq[MAX_LIGHTS] = {};
+static volatile uint32_t colorSeq[MAX_LIGHTS] = {};
+
+// Task that writes WLED state to Matter (the Arduino loop). attribute::update()
+// invokes _attrCb() synchronously on the calling task, so our own writes are
+// recognised by task. A global "syncing" flag would also discard commands that
+// the Matter task handles for other lights at the same moment.
+static TaskHandle_t mLoopTask = nullptr;
+
+// One command can change several attributes over a few hundred ms (an "on"
+// moves the level 254 -> 1 -> 254). Wait until the values settle, but not
+// forever, so that dragging a slider still updates the light.
+static const uint32_t SETTLE_MS = 300;
+static const uint32_t SETTLE_MAX_MS = 1000;
+
+// While booting, Matter applies its own start-up values. Those aren't commands.
+static const uint32_t STARTUP_IGNORE_MS = 5000;
+static volatile uint32_t mStartedAtMs = 0;
+static volatile bool mAcceptCommands = false;
 
 // ── Commissioning configuration ─────────────────────────────────────────────
 #ifndef MATTER_DEFAULT_PASSCODE
@@ -425,10 +464,28 @@ static esp_err_t _attrCb(esp_matter::attribute::callback_type_t type,
                           void *priv_data)
 {
   if (type != esp_matter::attribute::POST_UPDATE) return ESP_OK;
-  if (mSyncing) return ESP_OK;
+  if (mLoopTask && xTaskGetCurrentTaskHandle() == mLoopTask) return ESP_OK;
+  if (!mAcceptCommands) return ESP_OK;
 
   int idx = endpointIdToIndex(endpoint_id);
-  if (idx < 0) return ESP_OK;
+  if (idx < 0) {
+    if (cluster_id == MATTER_CL_ON_OFF && attribute_id == MATTER_AT_ON_OFF) {
+      for (uint8_t i = 0; i < presetStateCount; i++) {
+        PresetState &ps = presetStates[i];
+        if (ps.endpointId != endpoint_id) continue;
+        portENTER_CRITICAL(&pendingMux);
+        ps.on = val->val.b;
+        ps.order = ++presetOrder;
+        ps.changedMs = millis();
+        ps.dirty = true;
+        portEXIT_CRITICAL(&pendingMux);
+      }
+    }
+    return ESP_OK;
+  }
+
+  portENTER_CRITICAL(&pendingMux);
+  bool wasPending = matterHasPending(idx);
 
   if (cluster_id == MATTER_CL_ON_OFF && attribute_id == MATTER_AT_ON_OFF) {
     pendingStates[idx].on      = val->val.b;
@@ -463,6 +520,12 @@ static esp_err_t _attrCb(esp_matter::attribute::callback_type_t type,
         break;
     }
   }
+  if (matterHasPending(idx)) {
+    uint32_t now = millis();
+    if (!wasPending) pendingStates[idx].firstChangeMs = now;
+    pendingStates[idx].lastChangeMs = now;
+  }
+  portEXIT_CRITICAL(&pendingMux);
   return ESP_OK;
 }
 
@@ -489,17 +552,33 @@ static void applyPending() {
   uint8_t count = configStore.getLightCount();
 
   for (uint8_t i = 0; i < count; i++) {
-    PendingState &p = pendingStates[i];
+    PendingState &live = pendingStates[i];
 
-    bool anyChange = p.onDirty || p.briDirty || p.hsDirty || p.xyDirty || p.ctDirty;
-    if (!anyChange) continue;
+    // Copy the values and clear the flags in one step, so that a command
+    // arriving right now is either fully included or left for the next round.
+    PendingState p;
+    portENTER_CRITICAL(&pendingMux);
+    uint32_t now = millis();
+    bool ready = matterHasPending(i) &&
+                 (now - live.lastChangeMs >= SETTLE_MS ||
+                  now - live.firstChangeMs >= SETTLE_MAX_MS);
+    if (ready) {
+      memcpy(&p, &live, sizeof(p));
+      live.onDirty = false;
+      live.briDirty = false;
+      live.hsDirty = false;
+      live.xyDirty = false;
+      live.ctDirty = false;
+    }
+    portEXIT_CRITICAL(&pendingMux);
+    if (!ready) continue;
 
-    // Snapshot and clear flags
-    bool applyOn  = p.onDirty;  p.onDirty  = false;
-    bool applyBri = p.briDirty; p.briDirty = false;
-    bool applyHS  = p.hsDirty;  p.hsDirty  = false;
-    bool applyXY  = p.xyDirty;  p.xyDirty  = false;
-    bool applyCT  = p.ctDirty;  p.ctDirty  = false;
+    bool applyOn  = p.onDirty;
+    bool applyBri = p.briDirty;
+    bool applyHS  = p.hsDirty;
+    bool applyXY  = p.xyDirty;
+    bool applyCT  = p.ctDirty;
+    bool colorApplied = true;
 
     if (applyOn || applyBri) {
       bool on = p.on;
@@ -547,72 +626,252 @@ static void applyPending() {
       rgbToXY(r, g, b, zclX, zclY);
       lightStates[i].colorX = static_cast<float>(zclX) / 65279.0f;
       lightStates[i].colorY = static_cast<float>(zclY) / 65279.0f;
+    } else {
+      colorApplied = false;
     }
+
+    if (colorApplied) colorSeq[i] = colorSeq[i] + 1;
+    commandSeq[i] = commandSeq[i] + 1;
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Push WLED state changes (from web UI or external) back to Matter
+// Push state read from WLED (web UI, presets, buttons, ...) to Matter
 // ─────────────────────────────────────────────────────────────────────────────
 
-static byte prevCol[MAX_LIGHTS][4] = {};
-static byte prevBri[MAX_LIGHTS] = {};
-static bool prevOn[MAX_LIGHTS] = {};
+bool matterHasPending(uint8_t index) {
+  if (index >= MAX_LIGHTS) return false;
+  const PendingState &p = pendingStates[index];
+  return p.onDirty || p.briDirty || p.hsDirty || p.xyDirty || p.ctDirty;
+}
 
-static void syncToMatter() {
-  uint8_t count = configStore.getLightCount();
-  mSyncing = true;
+uint32_t matterCommandSeq(uint8_t index) {
+  return (index < MAX_LIGHTS) ? commandSeq[index] : 0;
+}
 
-  for (uint8_t i = 0; i < count; i++) {
-    bool curOn = lightStates[i].powerOn;
-    uint8_t curBri = lightStates[i].brightness;
-    uint8_t curR = lightStates[i].red;
-    uint8_t curG = lightStates[i].green;
-    uint8_t curB = lightStates[i].blue;
+uint32_t matterColorSeq(uint8_t index) {
+  return (index < MAX_LIGHTS) ? colorSeq[index] : 0;
+}
 
-    if (curOn == prevOn[i] && curBri == prevBri[i] &&
-        curR == prevCol[i][0] && curG == prevCol[i][1] &&
-        curB == prevCol[i][2])
-      continue;
+static void pushAttr(uint16_t epId, uint32_t cluster, uint32_t attr,
+                     esp_matter_attr_val_t val) {
+  esp_matter::attribute::update(epId, cluster, attr, &val);
+}
 
-    prevOn[i] = curOn;
-    prevBri[i] = curBri;
-    prevCol[i][0] = curR;
-    prevCol[i][1] = curG;
-    prevCol[i][2] = curB;
+void matterReportState(uint8_t index, const LightState &state, bool force) {
+  if (!mStarted || index >= configStore.getLightCount()) return;
+  uint16_t epId = endpoints[index].endpointId;
+  if (epId == 0) return;                 // added since boot, no endpoint yet
+  if (matterHasPending(index)) return;   // a newer Matter command wins
 
-    uint16_t epId = endpoints[i].endpointId;
-    esp_matter_attr_val_t val;
+  LightState &cur = lightStates[index];
+  uint8_t level = state.brightness > 0 ? state.brightness : 1;
 
-    // On/Off
-    val = esp_matter_bool(curOn);
-    esp_matter::attribute::update(epId, MATTER_CL_ON_OFF,
-                                  MATTER_AT_ON_OFF, &val);
+  bool onChanged  = cur.powerOn != state.powerOn;
+  bool briChanged = pendingStates[index].bri != level;
+  bool colChanged = cur.red != state.red || cur.green != state.green ||
+                    cur.blue != state.blue || cur.white != state.white;
+  if (!onChanged && !briChanged && !colChanged && !force) return;
 
-    // Level — only update when on.  The Matter Level Control cluster has a
-    // minimum value of 1; pushing 0 causes error 0x87 (CONSTRAINT_ERROR).
-    // When the light is off, the on_off attribute already reflects the state
-    // and current_level retains its last-known brightness (per Matter spec).
-    if (curOn && curBri > 0) {
-      val = esp_matter_nullable_uint8(curBri);
-      esp_matter::attribute::update(epId, MATTER_CL_LEVEL_CTRL,
-                                    MATTER_AT_CURRENT_LEVEL, &val);
+  // Remember what WLED is doing, so that a later "on" command that carries no
+  // level restores the right brightness.
+  portENTER_CRITICAL(&pendingMux);
+  if (!pendingStates[index].onDirty)  pendingStates[index].on  = state.powerOn;
+  if (!pendingStates[index].briDirty) pendingStates[index].bri = level;
+  portEXIT_CRITICAL(&pendingMux);
+
+  cur.powerOn    = state.powerOn;
+  cur.brightness = state.powerOn ? level : 0;
+
+  // attribute::update() takes the CHIP stack lock itself. The callbacks it
+  // triggers run on this task and are ignored by _attrCb().
+  pushAttr(epId, MATTER_CL_LEVEL_CTRL, MATTER_AT_CURRENT_LEVEL,
+           esp_matter_nullable_uint8(level));
+  pushAttr(epId, MATTER_CL_ON_OFF, MATTER_AT_ON_OFF, esp_matter_bool(state.powerOn));
+
+  if (colChanged) {
+    cur.red   = state.red;
+    cur.green = state.green;
+    cur.blue  = state.blue;
+    cur.white = state.white;
+
+    // Fold the white channel back in: Matter only knows the resulting color.
+    uint8_t r = min(255, state.red   + state.white);
+    uint8_t g = min(255, state.green + state.white);
+    uint8_t b = min(255, state.blue  + state.white);
+
+    uint8_t hue, sat;
+    uint16_t x, y;
+    rgbToMatterHS(r, g, b, hue, sat);
+    rgbToXY(r, g, b, x, y);
+    cur.colorX = static_cast<float>(x) / 65279.0f;
+    cur.colorY = static_cast<float>(y) / 65279.0f;
+
+    portENTER_CRITICAL(&pendingMux);
+    if (!pendingStates[index].hsDirty) {
+      pendingStates[index].hue = hue;
+      pendingStates[index].sat = sat;
     }
+    if (!pendingStates[index].xyDirty) {
+      pendingStates[index].colorX = x;
+      pendingStates[index].colorY = y;
+    }
+    if (!pendingStates[index].hsDirty && !pendingStates[index].xyDirty &&
+        !pendingStates[index].ctDirty) {
+      pendingStates[index].colorMode = MATTER_CM_HS;
+    }
+    portEXIT_CRITICAL(&pendingMux);
 
-    // Color — convert RGB to Matter hue/saturation
-    uint8_t matterHue, matterSat;
-    rgbToMatterHS(curR, curG, curB, matterHue, matterSat);
-
-    val = esp_matter_nullable_uint8(matterHue);
-    esp_matter::attribute::update(epId, MATTER_CL_COLOR_CTRL,
-                                  MATTER_AT_CURRENT_HUE, &val);
-
-    val = esp_matter_nullable_uint8(matterSat);
-    esp_matter::attribute::update(epId, MATTER_CL_COLOR_CTRL,
-                                  MATTER_AT_CURRENT_SAT, &val);
+    pushAttr(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_HUE, esp_matter_uint8(hue));
+    pushAttr(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_SAT, esp_matter_uint8(sat));
+    pushAttr(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_X, esp_matter_uint16(x));
+    pushAttr(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_Y, esp_matter_uint16(y));
+    pushAttr(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_COLOR_MODE, esp_matter_enum8(MATTER_CM_HS));
+    pushAttr(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_ENH_COLOR_MODE, esp_matter_enum8(MATTER_CM_HS));
   }
 
-  mSyncing = false;
+  ESP_LOGI("Matter", "WLED -> Matter ep%u: %s, level %u%s", epId,
+           state.powerOn ? "on" : "off", level, colChanged ? ", new color" : "");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WLED presets as on/off switches
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Runs after esp_matter::start(). Only then does the SDK know which endpoint
+// IDs were used before, which resume() needs to accept a chosen ID.
+static void createPresetEndpoints() {
+  presetStateCount = 0;
+  for (uint8_t i = 0; i < configStore.getPresetCount(); i++) {
+    const PresetConfig &cfg = configStore.getPreset(i);
+
+    esp_matter::endpoint::bridged_node::config_t bridgedCfg;
+    bridgedCfg.bridged_device_basic_information.reachable = true;
+    esp_matter::endpoint_t *ep = esp_matter::endpoint::bridged_node::resume(
+        mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, cfg.endpointId, nullptr);
+    if (!ep) {
+      ESP_LOGE("Matter", "Preset '%s': endpoint %u creation failed", cfg.name, cfg.endpointId);
+      continue;
+    }
+    esp_matter::endpoint::set_parent_endpoint(ep, mAggregator);
+
+    // A plug-in unit rather than a light: "turn on all lights" must not
+    // activate every preset.
+    esp_matter::endpoint::on_off_plugin_unit::config_t plugCfg;
+    if (esp_matter::endpoint::on_off_plugin_unit::add(ep, &plugCfg) != ESP_OK) {
+      ESP_LOGE("Matter", "Preset '%s': adding the switch failed", cfg.name);
+      esp_matter::endpoint::destroy(mNode, ep);
+      continue;
+    }
+
+    esp_matter::cluster_t *bdbi = esp_matter::cluster::get(ep, MATTER_CL_BDBI);
+    if (bdbi) {
+      char label[33] = {};
+      strncpy(label, cfg.name, 32);
+      esp_matter::cluster::bridged_device_basic_information::attribute::create_node_label(
+          bdbi, label, strlen(label));
+      char prodName[] = "WLED Preset";
+      esp_matter::cluster::bridged_device_basic_information::attribute::create_product_name(
+          bdbi, prodName, strlen(prodName));
+      char uid[33] = {};
+      snprintf(uid, sizeof(uid), "wled-preset-%u", cfg.endpointId);
+      esp_matter::cluster::bridged_device_basic_information::attribute::create_unique_id(
+          bdbi, uid, strlen(uid));
+    }
+
+    if (esp_matter::endpoint::enable(ep) != ESP_OK) {
+      ESP_LOGE("Matter", "Preset '%s': enabling the endpoint failed", cfg.name);
+      continue;
+    }
+
+    PresetState &ps = presetStates[presetStateCount];
+    ps.light = cfg.light;
+    ps.presetId = cfg.presetId;
+    ps.endpointId = cfg.endpointId;
+    ps.on = false;
+    ps.dirty = false;
+    ps.synced = false;
+    presetStateCount++;
+    ESP_LOGI("Matter", "Preset %u of light %u is endpoint %u ('%s')",
+             cfg.presetId, cfg.light, cfg.endpointId, cfg.name);
+  }
+}
+
+// Reserve the ID range of the presets before the stack starts: resume() only
+// accepts IDs below the SDK's stored "lowest unused endpoint ID".
+static void reservePresetEndpoints() {
+  if (configStore.getPresetCount() == 0) return;
+  nvs_handle_t h;
+  if (nvs_open("esp_matter_kvs", NVS_READWRITE, &h) != ESP_OK) return;
+  uint16_t stored = 0;
+  nvs_get_u16(h, "min_uu_ep_id", &stored);
+  if (stored < configStore.getNextPresetEndpoint()) {
+    nvs_set_u16(h, "min_uu_ep_id", configStore.getNextPresetEndpoint());
+    nvs_commit(h);
+  }
+  nvs_close(h);
+}
+
+bool matterPresetPending(uint8_t light) {
+  for (uint8_t i = 0; i < presetStateCount; i++) {
+    if (presetStates[i].light == light && presetStates[i].dirty) return true;
+  }
+  return false;
+}
+
+bool matterTakePresetCommand(uint8_t light, uint8_t &presetId, bool &on) {
+  if (reconfigPending) return false;
+
+  // A scene can switch several presets of one light at once. Take them
+  // together: the latest "on" wins from any "off".
+  int best = -1;
+  portENTER_CRITICAL(&pendingMux);
+  uint32_t now = millis();
+  bool settled = true;
+  for (uint8_t i = 0; i < presetStateCount; i++) {
+    const PresetState &ps = presetStates[i];
+    if (ps.light != light || !ps.dirty) continue;
+    if (now - ps.changedMs < SETTLE_MS) settled = false;
+    if (best < 0 || (ps.on && !presetStates[best].on) ||
+        (ps.on == presetStates[best].on && ps.order > presetStates[best].order)) {
+      best = i;
+    }
+  }
+  if (best >= 0 && settled) {
+    presetId = presetStates[best].presetId;
+    on = presetStates[best].on;
+    for (uint8_t i = 0; i < presetStateCount; i++) {
+      if (presetStates[i].light == light) presetStates[i].dirty = false;
+    }
+  }
+  portEXIT_CRITICAL(&pendingMux);
+  return best >= 0 && settled;
+}
+
+void matterReportPreset(uint8_t light, bool powerOn, int preset, int playlist) {
+  if (!mStarted) return;
+  for (uint8_t i = 0; i < presetStateCount; i++) {
+    PresetState &ps = presetStates[i];
+    if (ps.light != light) continue;
+    bool active = powerOn && (ps.presetId == preset || ps.presetId == playlist);
+
+    portENTER_CRITICAL(&pendingMux);
+    bool change = !ps.dirty && (ps.on != active || !ps.synced);
+    if (change) {
+      ps.on = active;
+      ps.synced = true;
+    }
+    portEXIT_CRITICAL(&pendingMux);
+
+    if (change) {
+      pushAttr(ps.endpointId, MATTER_CL_ON_OFF, MATTER_AT_ON_OFF, esp_matter_bool(active));
+      ESP_LOGI("Matter", "Preset ep%u is %s", ps.endpointId, active ? "active" : "inactive");
+    }
+  }
+}
+
+bool matterRestartNeeded() {
+  return reconfigPending;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -763,6 +1022,7 @@ void matterSetup() {
     lightStates[i].transitioning = false;
 
     memset(&pendingStates[i], 0, sizeof(PendingState));
+    pendingStates[i].bri = 254;
   }
 
   // Create Matter node — set the node_label so controllers (Google Home, etc.)
@@ -927,12 +1187,16 @@ void matterStart() {
   if (!mNodeReady || mStarted) return;
 
   ESP_LOGI("Matter", "Starting Matter stack");
+  reservePresetEndpoints();
   esp_err_t err = esp_matter::start(_eventCb);
   if (err != ESP_OK) {
     ESP_LOGE("Matter", "esp_matter::start failed (0x%x)", err);
     return;
   }
 
+  createPresetEndpoints();
+
+  mStartedAtMs = millis();
   mStarted = true;
   ESP_LOGI("Matter", "Stack started");
   ESP_LOGI("Matter", "Passcode: %lu  Discriminator: %u",
@@ -956,8 +1220,12 @@ void matterLoop() {
     doMatterFactoryReset();  // does not return — calls esp_restart()
   }
 
+  if (!mLoopTask) mLoopTask = xTaskGetCurrentTaskHandle();
+  if (!mAcceptCommands && millis() - mStartedAtMs >= STARTUP_IGNORE_MS) {
+    mAcceptCommands = true;
+  }
+
   applyPending();
-  syncToMatter();
 }
 
 bool matterIsStarted() {
@@ -975,12 +1243,6 @@ const LightState& matterGetLightState(uint8_t index) {
   static LightState defaultState = {true, 254, 255, 255, 255, 0};
   if (index >= MAX_LIGHTS) return defaultState;
   return lightStates[index];
-}
-
-void matterReportState(uint8_t index, const LightState& state) {
-  if (index >= MAX_LIGHTS) return;
-  lightStates[index] = state;
-  // syncToMatter() in the next loop iteration will push to Matter
 }
 
 void matterReconfigure() {
