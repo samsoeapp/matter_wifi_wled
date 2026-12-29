@@ -1,80 +1,94 @@
 /*
  * Matter WiFi WLED Bridge - WLED Output
  *
- * Controls WLED devices via their JSON API over HTTP.
- * Each configured light maps to a WLED device on the network.
- * Sends HTTP POST to /json/state to set color, brightness, and on/off, and
- * polls the same endpoint so that changes made in WLED itself reach Matter.
+ * Keeps the WLED devices and Matter in step, in both directions: delivers the
+ * commands of the smart home apps to WLED and reports back what changes there.
+ *
+ * Runs in the Arduino loop. Requests to WLED block it, so timeouts are short
+ * and at most one device is read per call.
  */
 
 #pragma once
 
+#include "bridge_config.h"
+#include "matter_manager.h"
+#include "wled_live.h"
+#include "wled_protocol.h"
+
 #include <Arduino.h>
-#include "config_store.h"
 
 class WledOutput {
 public:
-  /**
-   * Initialize the output subsystem.
-   * Call after configStore.begin() and WiFi is available.
-   */
-  void begin();
+  // Start working with a configuration. Has to follow matterConfigure() with
+  // the same one, and `config` has to stay valid.
+  void configure(const BridgeConfig& config);
 
-  /**
-   * Update all WLED devices from light states.
-   * Called at a fixed rate from the main loop.
-   * Only sends to lights that received a new Matter command.
-   */
-  void update(const LightConfig* lights, const LightState* states, uint8_t count);
+  // Deliver commands and read changes. Call from the main loop.
+  void update();
 
-  /**
-   * Read back the state of at most one WLED device per call and report
-   * changes to Matter. Skips lights with an undelivered Matter command.
-   */
-  void poll(const LightConfig* lights, uint8_t count);
-
-  /**
-   * Stop all output and release resources.
-   */
+  // Let go of the configuration and close all connections
   void stop();
 
-  /**
-   * Return true if the output subsystem is initialized and active.
-   */
-  bool isRunning() const { return initialized; }
+  // Hold all traffic, e.g. during a firmware upload. May be called from any task.
+  void pause() { paused = true; }
+  void resume() { paused = false; }
+
+  // For the web page, so called from another task. Returns false while the state of the device is unknown.
+  bool getLampView(uint8_t light, LightView& view) const;
+  bool isReachable(uint8_t light) const { return light < MAX_LIGHTS && !devices[light].offline; }
 
 private:
-  bool initialized = false;
+  struct Device {
+    WledState     state;
+    bool          known;          // `state` was read at least once
+    bool          offline;
+    uint8_t       readErrors;     // consecutive
+    uint32_t      nextReadMs;
+    uint32_t      holdReadsMs;    // WLED is still busy with a command until then
+    uint32_t      lastCommandMs;  // when a light command was last delivered
+    uint32_t      nextLinkMs;     // earliest next attempt to get live updates
+    PresetTracker preset;
+    WledLiveLink  link;
 
-  struct DeviceState {
-    uint32_t sentSeq;         // last delivered matterCommandSeq()
-    uint32_t sentColorSeq;    // last delivered matterColorSeq()
-    uint32_t sendErrors;      // consecutive failed sends
-    uint32_t pollErrors;      // consecutive failed polls
-    uint32_t nextSendMs;      // earliest next send (after a failure)
-    uint32_t nextPollMs;      // earliest next poll
-    uint32_t lastCommandMs;   // when a light command was last delivered
-    uint8_t  presetToSend;    // preset to activate, 0 if none
-    uint8_t  presetErrors;    // consecutive failed preset sends
-    bool     offToSend;       // the active preset was switched off
-    int16_t  activePreset;    // from the last poll, -1 if none
-    int16_t  activePlaylist;
-    bool     forceReport;     // push the next poll to Matter unconditionally
+    uint8_t  presetToSend;        // 0 if none
+    bool     offToSend;           // the active preset was switched off
+    uint8_t  presetErrors;
+    uint32_t nextPresetMs;
   };
-  DeviceState devices[MAX_LIGHTS] = {};
-  uint8_t pollIndex = 0;
 
-  // Send state to a single WLED device via HTTP POST
-  bool sendToWled(const LightConfig& cfg, const LightState& state, bool withColor);
+  // Delivery to one light in the smart home app
+  struct Delivery {
+    bool         queued;
+    LightCommand command;
+    uint8_t      errors;
+    uint32_t     nextAttemptMs;
+    bool         shownValid;      // `shown` is what Matter has
+    LightView    shown;
+    bool         reachable;
+    bool         reachableValid;  // `reachable` is what Matter has
+  };
 
-  // Send a JSON body to a single WLED device via HTTP POST
-  bool postToWled(const LightConfig& cfg, const char* payload, size_t length);
+  const BridgeConfig* config = nullptr;
+  volatile bool paused = false;
+  Device   devices[MAX_LIGHTS] = {};
+  Delivery deliveries[MATTER_SLOTS] = {};
+  uint8_t  nextDevice = 0;
 
-  // Deliver a preset switched in Matter, once the light's own commands are out
-  void updatePreset(uint8_t index, const LightConfig& cfg);
+  void deliverLight(uint8_t slot);
+  bool sendLight(uint8_t slot);
+  void takePresetCommand(uint8_t light);
+  void deliverPreset(uint8_t light);
 
-  // Read on/off, brightness, color and active preset from a single WLED device
-  bool readFromWled(const LightConfig& cfg, LightState& state, int& preset, int& playlist);
+  void listen(uint8_t light);
+  void connectLink(uint8_t light);
+  bool isBusy(uint8_t light) const;
+  void readNextDevice();
+  bool readDevice(uint8_t light);
+  void onReadFailed(uint8_t light);
+
+  void reportDevice(uint8_t light, int exceptSlot);
+  void reportLight(uint8_t slot);
+  void reportReachable(uint8_t slot, bool reachable);
 };
 
 extern WledOutput wledOutput;

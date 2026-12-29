@@ -132,9 +132,11 @@ static bool queryWledInfo(const char* host, uint16_t port, WledDeviceInfo& info)
   if (!leds.isNull()) {
     info.ledCount = leds["count"] | 0;
     info.isRGBW = leds["rgbw"] | false;
+    info.hasCCT = leds["cct"].as<bool>();  // a number in WLED 0.14 and later
   } else {
     info.ledCount = 0;
     info.isRGBW = false;
+    info.hasCCT = false;
   }
 
   return true;
@@ -163,10 +165,6 @@ static bool mdnsResultToIP(mdns_result_t* r, char* ipStr, size_t ipStrLen) {
 }
 
 void wledDiscoveryInit() {
-  if (sMdnsReady) {
-    return;
-  }
-
   ESP_LOGI(TAG, "Initializing mDNS for WLED discovery...");
 
   // mdns_init() is safe to call if CHIP has already called it (returns ESP_OK

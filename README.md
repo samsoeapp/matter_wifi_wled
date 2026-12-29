@@ -1,6 +1,6 @@
 # Matter WiFi WLED Bridge
 
-ESP32 firmware that bridges [Matter](https://csa-iot.org/all-solutions/matter/) smart home protocol to [WLED](https://kno.wled.ge/) LED controllers over WiFi. Uses a **Matter Bridge architecture** so each WLED device appears as an independently named light in Apple Home, Google Home, and Amazon Alexa.
+ESP32 firmware that bridges [Matter](https://csa-iot.org/all-solutions/matter/) smart home protocol to [WLED](https://kno.wled.ge/) LED controllers over WiFi. Uses a **Matter Bridge architecture**, so every WLED lamp, segment or preset you choose appears under its own name in Apple Home, Google Home, and Amazon Alexa.
 
 ```
 Apple Home / Google Home / Alexa
@@ -18,10 +18,11 @@ Apple Home / Google Home / Alexa
 ## Features
 
 - **Matter-compatible** — works with Apple Home, Google Home, and Alexa
-- **Bridge architecture** — each WLED device gets its own name in smart home apps
-- **Stable endpoint IDs** — MAC-based persistence keeps devices stable across reboots
-- **Up to 16 WLED lights** — each exposed as an independent bridged endpoint
-- **Full color control** — hue/saturation, CIE XY, and color temperature (mireds)
+- **Choose what you share** - the whole lamp, separate segments, presets, or any mix of them
+- **Two-way sync** - changes made in WLED show up in your smart home app, and offline lamps are shown as not responding
+- **Stable endpoint IDs** - devices keep their room and automations after a restart or a change in settings
+- **Up to 16 WLED devices** - sharing 16 lights (lamps and segments) and 8 presets between them
+- **Full color control** — hue/saturation, CIE XY, and color temperature, using the white LEDs of RGBW and RGBCCT strips
 - **mDNS auto-discovery** — finds WLED devices on your network automatically
 - **Web configuration UI** — captive portal for WiFi setup, device management, live updates via SSE
 - **WiFi-only commissioning** — no Bluetooth/BLE required
@@ -42,14 +43,14 @@ All targets require **8MB flash** minimum (the firmware is ~2MB, and 8MB allows 
 
 ### Browser Install (Easiest)
 
-Visit the [web installer](https://netmindz.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB.
+Visit the [web installer](https://samsoeapp.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB.
 
 ### Build from Source
 
 **Prerequisites:** [PlatformIO](https://platformio.org/) (CLI or IDE)
 
 ```bash
-git clone https://github.com/netmindz/matter_wifi_wled.git
+git clone https://github.com/samsoeapp/matter_wifi_wled.git
 cd matter_wifi_wled
 pio run -e esp32s3        # ESP32-S3 with 8MB flash (default)
 # or: pio run -e esp32    # Classic ESP32 with 8MB flash
@@ -84,8 +85,9 @@ The firmware uses PlatformIO's **dual framework mode** (`arduino` + `espidf`). A
 ```
 Endpoint 0  — Root Node (Basic Information)
 Endpoint 1  — Aggregator (device type 0x000E, bridge container)
-Endpoint 2  — Bridged Node + Extended Color Light (WLED device 1)
-Endpoint 3  — Bridged Node + Extended Color Light (WLED device 2)
+Endpoint 2+ - Bridged Node + Extended Color Light (lamps added by firmware up to 0.1.0)
+Endpoint 1000+ - Bridged Node + Extended Color Light (a lamp or segment)
+               or Bridged Node + On/Off Plug-in Unit (a preset)
   ...
 ```
 
@@ -93,24 +95,37 @@ Each bridged node carries a `bridged_device_basic_information` cluster (0x0039) 
 
 ### Endpoint ID Persistence
 
-Endpoint IDs are deterministic and stable across reboots. When a WLED device is first added, the Matter stack auto-assigns an endpoint ID via `bridged_node::create()`. The bridge saves a mapping of WLED MAC address to endpoint ID in the `mtwled_epmap` NVS namespace. On subsequent boots, `bridged_node::resume()` re-creates each endpoint at its saved ID, so Matter controllers recognise it as the same device. This prevents devices from appearing as "new" after a reboot or configuration change.
+A controller recognises a bridged device by its endpoint ID. `ConfigStore` hands out these IDs, stores them with the configuration and never uses one twice. IDs from firmware up to 0.1.0 are taken over from the `mtwled_epmap` NVS namespace.
+
+All bridged endpoints are created with `bridged_node::resume()` right after the Matter stack starts, so they can also be added and removed while it runs. The SDK only accepts an ID below its own stored counter, which is why `reserveEndpointIds()` raises that first.
 
 ### Source Files
 
 | File | Purpose |
 |------|---------|
 | `src/main.cpp` | Entry point, setup/loop, ArduinoOTA |
-| `src/matter_manager.cpp` | Matter stack: bridge topology, endpoints, attribute callbacks |
+| `src/matter_manager.cpp` | Matter stack: what is shared, commands from and reports to controllers |
+| `src/matter_endpoints.cpp` | Creates and removes the bridged devices in the Matter data model |
+| `src/matter_pairing.cpp` | Manual pairing code and QR payload |
+| `src/light_inbox.cpp` | Turns a series of Matter attribute changes into one command |
+| `src/color_convert.cpp` | Conversions between RGB, hue/saturation, CIE xy and color temperature |
+| `src/bridge_config.cpp` | The configuration: limits, validation, JSON format, endpoint IDs |
 | `src/web_ui.cpp` | esp_http_server, REST API, SSE event stream, captive portal, WiFi management |
-| `src/config_store.cpp` | NVS persistence for light configuration |
+| `src/config_store.cpp` | NVS persistence for the configuration |
+| `src/web_wled_options.cpp` | Lists the segments and presets of a WLED device for the web UI |
 | `src/wled_discovery.cpp` | mDNS discovery of WLED devices on the network |
-| `src/wled_output.cpp` | Sends state to and polls state from the WLED `/json/state` API |
+| `src/wled_output.cpp` | Keeps the WLED devices and Matter in step |
+| `src/wled_protocol.cpp` | Meaning of the WLED `/json/state` format |
+| `src/wled_live.cpp`, `src/websocket_frames.cpp` | Live updates from the WLED WebSocket |
+| `src/wled_http.cpp` | HTTP requests to WLED |
+| `web/` | The web UI: page, styles and scripts |
 
 ### Build Scripts
 
 | Script | Purpose |
 |--------|---------|
 | `setup_matter_component.py` | Pre-script: copies `idf_component.yml`, patches TypeTraits.h |
+| `generate_web_assets.py` | Pre-script: packs `web/` into the compressed `include/web_assets.h` |
 | `generate_embed_files.py` | Post-script: generates `.S` cert embed files, patches TypeTraits.h |
 | `fix_nodelist.py` | Pre-script: fixes SCons `NodeList` flattening in dual-framework builds |
 
@@ -122,11 +137,24 @@ Endpoint IDs are deterministic and stable across reboots. When a WLED device is 
 - **Native HTTP client** — Uses ESP-IDF's `esp_http_client` instead of Arduino's `HTTPClient` to avoid `ssl_client` linker errors in dual-framework mode.
 - **esp_netif for WiFi state** — After Matter starts, Arduino's `WiFi.status()` reports disconnected (state 254) even when connected. All WiFi state queries use `esp_netif` directly.
 
-## WLED Presets as Switches
+## Choosing What to Share
 
-Click **Presets** next to a light in the web UI, select the presets you want and restart the bridge. Each one appears as an on/off switch in your smart home app (up to 8 in total). The switch is on while that preset or playlist is active in WLED. Switching it off turns the light off.
+Click **Set up** next to a WLED device in the web UI. Changes take effect right away, without a restart or pairing again.
 
-WLED leaves a preset as soon as anything changes, including the brightness, so the switch then turns off while the light stays on.
+**Whole lamp** is one light that controls every segment together. **Segments** can each be a light of their own. To control only a few segments, turn off the whole lamp and turn on those segments. Turning on a segment while the lamp is off lights up just that segment. WLED's own brightness for the whole lamp also limits its segments.
+
+**Presets** appear as on/off switches. A switch is on while that preset or playlist is active in WLED. Switching it off turns the lamp off.
+
+Every item can have its own name. With nothing turned on, a device stays hidden from your smart home app but remains in the web UI.
+
+| Behavior | Default | What it does |
+|----------|---------|--------------|
+| Keep the effect when picking a color | Off | The running effect takes over the new color, instead of the light turning solid |
+| Switch on right away | On | Doesn't wait for a brightness that may follow. A scene can briefly show the old brightness |
+| Keep preset switches on when dimming | On | WLED itself leaves a preset after any change, including the brightness |
+| Live updates | On | Follows WLED through its WebSocket, for up to 8 devices at a time. Otherwise the bridge checks every 1.5 seconds |
+
+If you remove something from the shared items, your smart home app forgets its room and automations. A whole lamp gets the same endpoint ID when you share it again, a segment or preset gets a new one.
 
 ## Matter Factory Reset
 
@@ -139,7 +167,7 @@ Reset Matter commissioning state without losing WiFi credentials:
 curl -X POST http://<device-ip>/api/matter/reset
 ```
 
-This erases Matter fabric data (`chip-config`, `chip-counters`, `chip-factory`, `CHIP_KVS`, `esp_matter_kvs`, `node`, `mtwled_epmap` NVS namespaces) and restarts the device. WiFi credentials and light configuration are preserved, but endpoint IDs will be reassigned on next boot.
+This erases Matter fabric data (`chip-config`, `chip-counters`, `chip-factory`, `CHIP_KVS`, `esp_matter_kvs`, `node`, `mtwled_epmap` NVS namespaces) and restarts the device. WiFi credentials, the configuration and its endpoint IDs are preserved.
 
 ## Partition Table (8MB Flash — Default)
 
@@ -174,7 +202,9 @@ pip install pytest requests
 BRIDGE_IP=<device-ip> pytest tests/ -v
 ```
 
-Tests cover the REST API (status, config, light states), SSE event stream, WLED mDNS discovery, web UI, config persistence, and bridge-to-WLED forwarding. Run `pytest tests/ --run-destructive` to include tests that modify device state (factory reset, config wipe).
+`tests/test_native.py` needs no device: it compiles the configuration, protocol and color code for your computer and tests that.
+
+The other tests cover the REST API (status, config, light states), SSE event stream, WLED mDNS discovery, web UI, config persistence, and bridge-to-WLED forwarding. Run `pytest tests/ --run-destructive` to include tests that modify device state (factory reset, config wipe).
 
 See [AGENTS.md](AGENTS.md#tests) for full test documentation.
 

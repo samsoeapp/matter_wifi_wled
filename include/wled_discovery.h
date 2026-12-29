@@ -20,13 +20,14 @@ struct WledDeviceInfo {
   char mac[18];        // MAC address (from /json/info)
   uint16_t ledCount;   // Number of LEDs
   bool isRGBW;         // Has white channel
+  bool hasCCT;         // Has separate warm and cool white
   char version[16];    // WLED firmware version
 };
 
 /**
  * Initialize the mDNS subsystem for WLED discovery.
- * Must be called once after WiFi is connected (before or after Matter starts).
- * Safe to call multiple times — subsequent calls are no-ops.
+ * Call once WiFi is connected, and again after Matter starts: that can leave
+ * mDNS switched off on the WiFi interface.
  */
 void wledDiscoveryInit();
 

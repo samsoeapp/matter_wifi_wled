@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Matter WLED Bridge</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231a1a2e'/%3E%3Cpath d='M18 4L8 18h6l-2 10 10-14h-6z' fill='%2300d4ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Matter WLED Bridge</h1>
+  <dl class="status">
+    <div><dt>WiFi</dt><dd id="wifiStatus">...</dd></div>
+    <div><dt>Matter</dt><dd id="matterStatus">...</dd></div>
+    <div><dt>WLED devices</dt><dd id="lightCountStatus">0</dd></div>
+  </dl>
+</header>
+
+<main>
+  <section class="card" id="wifiSetup" hidden>
+    <h2>Connect to your WiFi</h2>
+    <label for="wifiSSID">Network name</label>
+    <input type="text" id="wifiSSID" autocomplete="off">
+    <label for="wifiPass">Password</label>
+    <input type="password" id="wifiPass">
+    <button class="btn primary" onclick="saveWifi()">Connect</button>
+  </section>
+
+  <section class="card">
+    <div class="heading">
+      <h2>WLED devices</h2>
+      <button class="btn primary" id="addButton" onclick="openEditor(-1)">Add device</button>
+    </div>
+    <ul id="lightList"><li class="empty">Loading</li></ul>
+  </section>
+
+  <section class="card" id="pairingCard" hidden>
+    <h2>Pair with a smart home app</h2>
+    <p class="hint">Use this code to add the bridge in Apple Home, Google Home or Alexa. You only do this once: new lamps, segments and presets appear by themselves.</p>
+    <p class="code" id="pairingCode"></p>
+    <p class="hint">QR code: <a id="qrLink" target="_blank" rel="noopener"></a></p>
+  </section>
+
+  <details class="card">
+    <summary>Firmware update</summary>
+    <label for="otaFile">Firmware file (.bin)</label>
+    <input type="file" accept=".bin" id="otaFile">
+    <button class="btn" type="button" onclick="uploadOTA()">Upload and install</button>
+    <div id="otaProgress" style="display:none">
+      <div class="progress"><div id="otaBar"></div></div>
+      <p class="hint" id="otaStatus">Uploading...</p>
+    </div>
+  </details>
+
+  <details class="card">
+    <summary>Logs</summary>
+    <div class="actions">
+      <button class="btn" onclick="refreshLogs()">Refresh</button>
+      <button class="btn" onclick="clearLogs()">Clear</button>
+      <label class="inline"><input type="checkbox" id="logAutoRefresh" onchange="toggleLogAutoRefresh()"> Refresh automatically</label>
+    </div>
+    <pre id="logOutput">Choose Refresh to load the logs.</pre>
+  </details>
+
+  <details class="card">
+    <summary>Restart and reset</summary>
+    <div class="actions">
+      <button class="btn" onclick="restartDevice()">Restart</button>
+      <button class="btn" onclick="matterReset()">Unpair from smart home apps</button>
+      <button class="btn danger" onclick="factoryReset()">Erase everything</button>
+    </div>
+  </details>
+</main>
+
+<dialog id="editor" aria-labelledby="editorTitle">
+  <form method="dialog" onsubmit="event.preventDefault(); if (!byId('saveButton').disabled) saveEditor();">
+    <h2 id="editorTitle"></h2>
+    <div class="dialog-body">
+      <section id="findSection">
+        <button type="button" class="btn primary" id="discoverBtn" onclick="discoverWled()">Search my network</button>
+        <div id="discoveryResults"></div>
+        <label for="manualHost">Or enter an IP address or hostname</label>
+        <div class="row">
+          <input type="text" id="manualHost" placeholder="192.168.1.50" autocapitalize="off" autocorrect="off" onkeydown="if (event.key === 'Enter') { event.preventDefault(); chooseManualDevice(); }">
+          <button type="button" class="btn" onclick="chooseManualDevice()">Continue</button>
+        </div>
+      </section>
+
+      <section id="shareSection">
+        <h3>Show in your smart home app</h3>
+        <div id="readStatus" aria-live="polite"></div>
+        <div id="lampChoice"></div>
+
+        <div class="heading">
+          <h4>Segments, each as its own light</h4>
+          <button type="button" class="link" id="allSegments" onclick="toggleAllSegments()">Turn all on</button>
+        </div>
+        <ul class="choices" id="segmentList"></ul>
+        <p class="hint" id="segmentHint" hidden>The brightness you set in WLED for the whole lamp also limits these segments.</p>
+
+        <h4>Presets, each as a switch</h4>
+        <ul class="choices" id="presetList"></ul>
+        <p class="hint">Turning a preset switch off turns the lamp off.</p>
+
+        <p class="notice" id="nothingShared" hidden>Nothing is turned on, so this WLED device stays hidden from your smart home app.</p>
+        <p class="hint" id="usage"></p>
+      </section>
+
+      <section id="behaviourSection">
+        <h3>Behavior</h3>
+        <ul class="choices" id="behaviourList"></ul>
+        <details id="connection">
+          <summary>Connection and LED type</summary>
+          <label for="wledHost">IP address or hostname</label>
+          <input type="text" id="wledHost" autocapitalize="off" autocorrect="off" onchange="onAddressChange()">
+          <div class="row">
+            <div><label for="wledPort">Port</label><input type="number" id="wledPort" min="1" max="65535" onchange="onAddressChange()"></div>
+            <div><label for="lightType">LED type</label>
+              <select id="lightType">
+                <option value="RGB">Color (RGB)</option>
+                <option value="RGBW">Color and white (RGBW)</option>
+                <option value="RGBCCT">Color, warm and cool white</option>
+              </select></div>
+          </div>
+        </details>
+      </section>
+    </div>
+    <p class="error" id="editorError" role="alert"></p>
+    <div class="actions dialog-actions">
+      <button type="button" class="btn danger" id="deleteButton" onclick="deleteDevice()">Remove</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn" onclick="closeEditor()">Cancel</button>
+      <button type="submit" class="btn primary" id="saveButton">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="usageModal" aria-labelledby="usageModalTitle">
+  <h2 id="usageModalTitle"></h2>
+  <p id="usageModalDesc"></p>
+  <p class="hint">You can help improve the bridge by sharing anonymous hardware details, like the chip type and the number of devices. No personal data or network activity is collected.</p>
+  <label class="inline"><input type="checkbox" id="usageSaveChoice"> Remember my choice for future updates</label>
+  <div class="actions dialog-actions">
+    <span class="spacer"></span>
+    <button class="btn" onclick="usageRespond(false)">Don't share</button>
+    <button class="btn primary" onclick="usageRespond(true)">Share</button>
+  </div>
+</dialog>
+
+<div id="toast" role="status"></div>
+
+<script src="maintenance.js"></script>
+<script src="device-editor.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

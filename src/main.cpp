@@ -4,10 +4,10 @@
  * ESP32-S3 firmware that:
  * 1. Provides a captive portal for WiFi setup
  * 2. Hosts a web UI for configuring WLED devices as Matter lights
- * 3. Presents each WLED device as a Matter Extended Color Light
- *    (compatible with Apple Home, Google Home, Amazon Alexa)
+ * 3. Presents WLED devices, or only some of their segments and presets, as
+ *    Matter devices (compatible with Apple Home, Google Home, Amazon Alexa)
  * 4. Sends color/brightness commands to WLED devices via their JSON API
- * 5. Polls the WLED devices so that changes made there show up in Matter
+ * 5. Follows the WLED devices so that changes made there show up in Matter
  *
  * Architecture:
  *   Apple Home / Google Home / Alexa
@@ -26,11 +26,17 @@
 #include "wled_output.h"
 #include "web_ui.h"
 #include "matter_manager.h"
+#include "wled_discovery.h"
 #include "log_buffer.h"
 
-// How often to check for commands to send and devices to poll
-static const unsigned long WLED_UPDATE_INTERVAL_MS = 100;
+// How often to check for commands to send and devices to read
+static const unsigned long WLED_UPDATE_INTERVAL_MS = 20;
 static unsigned long lastWledUpdate = 0;
+
+// The configuration in use. Changes made in the web page are taken over by
+// applyConfiguration(), without a restart.
+static BridgeConfig activeConfig;
+static uint32_t activeRevision = 0;
 
 void setup() {
   Serial.begin(115200);
@@ -44,10 +50,11 @@ void setup() {
   configStore.begin();
   ESP_LOGI("Main", "Loaded %d light(s) from config", configStore.getLightCount());
 
-  // 2. Init Matter node and endpoints (must be before WiFi for some SDK paths)
-  matterSetup();
+  // 2. Init Matter node (must be before WiFi for some SDK paths)
+  configStore.copyTo(activeConfig);
+  matterSetup(activeConfig);
 
-  // 3. Start WiFi + Web UI (this also triggers matterStart() on WiFi connect)
+  // 3. Start WiFi + Web UI. Matter itself starts from the loop, once WiFi is up.
   webSetup();
 
   // 3b. Setup ArduinoOTA for network-based firmware upload from PlatformIO
@@ -66,14 +73,18 @@ void setup() {
     ESP_LOGE("OTA", "OTA error: %u", error);
   });
   ArduinoOTA.begin();
-
-  // 4. Init WLED output
-  wledOutput.begin();
 }
 
-// Interpolate a single channel value for smooth transitions
-static uint8_t interpolate(uint8_t start, uint8_t end, float progress) {
-  return static_cast<uint8_t>(start + (static_cast<float>(end) - static_cast<float>(start)) * progress);
+static void applyConfiguration() {
+  uint32_t revision = configStore.getRevision();
+  if (revision == activeRevision || !isWiFiConnected()) return;
+
+  wledOutput.stop();  // it uses activeConfig
+  configStore.copyTo(activeConfig);
+  activeRevision = revision;
+  matterConfigure(activeConfig);
+  wledDiscoveryInit();
+  wledOutput.configure(activeConfig);
 }
 
 void loop() {
@@ -83,47 +94,13 @@ void loop() {
   // Handle OTA updates
   ArduinoOTA.handle();
 
-  // Process Matter state changes
   matterLoop();
+  applyConfiguration();
 
   // Exchange state with the WLED devices at a fixed rate
   unsigned long now = millis();
   if (now - lastWledUpdate >= WLED_UPDATE_INTERVAL_MS) {
     lastWledUpdate = now;
-
-    uint8_t count = configStore.getLightCount();
-    if (count > 0) {
-      // Build array of current states from Matter
-      LightState states[MAX_LIGHTS];
-      for (uint8_t i = 0; i < count; i++) {
-        states[i] = matterGetLightState(i);
-
-        // Apply transition interpolation if active
-        if (states[i].transitioning) {
-          if (now >= states[i].transitionEnd) {
-            // Transition complete
-            states[i].transitioning = false;
-          } else {
-            uint32_t elapsed = now - states[i].transitionStart;
-            uint32_t duration = states[i].transitionEnd - states[i].transitionStart;
-            float progress = (duration > 0) ? static_cast<float>(elapsed) / static_cast<float>(duration) : 1.0f;
-            if (progress > 1.0f) progress = 1.0f;
-
-            // Interpolate from start values toward target values
-            states[i].brightness = interpolate(states[i].startBrightness, states[i].brightness, progress);
-            states[i].red   = interpolate(states[i].startRed, states[i].red, progress);
-            states[i].green = interpolate(states[i].startGreen, states[i].green, progress);
-            states[i].blue  = interpolate(states[i].startBlue, states[i].blue, progress);
-            states[i].white = interpolate(states[i].startWhite, states[i].white, progress);
-          }
-        }
-      }
-
-      // Update WLED devices
-      wledOutput.update(&configStore.getLight(0), states, count);
-
-      // Pick up changes made in WLED itself
-      wledOutput.poll(&configStore.getLight(0), count);
-    }
+    wledOutput.update();
   }
 }

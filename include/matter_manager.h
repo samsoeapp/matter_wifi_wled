@@ -1,10 +1,11 @@
 /*
  * Matter WiFi WLED Bridge - Matter Manager
  *
- * Manages the Matter (Project CHIP) stack using a Bridge architecture.
- * An Aggregator endpoint holds Bridged Node endpoints, each composited
- * with Extended Color Light — giving each WLED device its own name in
- * Google Home, Apple Home, and Alexa.
+ * Runs the Matter (Project CHIP) stack as a bridge. Every lamp, segment or
+ * preset the user shares occupies one slot, which is one bridged device in the
+ * smart home app: a color light, or a switch for a preset.
+ *
+ * Everything except matterGet...() has to be called from the Arduino loop task.
  *
  * Uses WiFi-only on-network commissioning (no BLE required).
  * Compatible with Apple Home, Google Home, and Amazon Alexa.
@@ -15,67 +16,71 @@
 
 #pragma once
 
+#include "bridge_config.h"
+#include "wled_protocol.h"
+
 #include <Arduino.h>
-#include "config_store.h"
 
-// Initialize Matter node and endpoints (call from setup())
-void matterSetup();
+enum MatterSlotKind : uint8_t {
+  SLOT_FREE,
+  SLOT_LAMP,
+  SLOT_SEGMENT,
+  SLOT_PRESET,
+};
 
-// Start the Matter stack (call after WiFi STA connects)
-void matterStart();
+struct MatterSlot {
+  MatterSlotKind kind;
+  uint8_t  light;        // index of the WLED device in the configuration
+  uint8_t  wledId;       // segment or preset ID in WLED
+  uint16_t endpointId;
+  char     name[33];
+};
 
-// Process Matter state changes in the main loop
+static const uint8_t MATTER_SLOTS = MAX_SHARED_PARTS;
+
+// ── Life cycle ───────────────────────────────────────────────────────────────
+
+// Prepare the Matter node, if the configuration shares anything. Call once from
+// setup(), before WiFi starts.
+void matterSetup(const BridgeConfig& config);
+
+// Make the smart home app show exactly what the configuration shares. Starts
+// the Matter stack when it is first needed, so WiFi has to be connected.
+void matterConfigure(const BridgeConfig& config);
+
+// Call from the main loop
 void matterLoop();
 
-// Called when WiFi connects (starts Matter if deferred)
-void matterOnWifiConnected();
-
-// Check if Matter stack has started
 bool matterIsStarted();
 
-// Check if the device has been commissioned to a Matter fabric
-bool matterIsCommissioned();
-
-// Get the current state of a light (set by Matter commands)
-const LightState& matterGetLightState(uint8_t index);
-
-// Report the state read from a WLED device to the Matter fabric. Only pushes
-// what changed, unless force is set. Call from the Arduino loop only.
-// state.brightness is the level (1-254), also when the light is off.
-void matterReportState(uint8_t index, const LightState& state, bool force);
-
-// Fetch a settled preset command for a light. presetId is the WLED preset to
-// activate, or to leave when on is false. Returns false when there is none.
-bool matterTakePresetCommand(uint8_t light, uint8_t& presetId, bool& on);
-
-// True while a preset command for this light waits to be fetched
-bool matterPresetPending(uint8_t light);
-
-// Report which preset / playlist is active on a WLED device (-1: none).
-// Call from the Arduino loop only.
-void matterReportPreset(uint8_t light, bool powerOn, int preset, int playlist);
-
-// True when the light configuration changed and a restart is needed
-bool matterRestartNeeded();
-
-// True while a Matter command for this light is still waiting to be applied
-bool matterHasPending(uint8_t index);
-
-// Incremented for every applied Matter command / color command
-uint32_t matterCommandSeq(uint8_t index);
-uint32_t matterColorSeq(uint8_t index);
-
-// Signal that light config has changed (requires restart)
-void matterReconfigure();
-
-// Get the 11-digit manual pairing code for a light endpoint
-void matterGetPairingCode(char* out, size_t outLen);
-
-// Get the QR code payload string (MT:XXXXX format)
-void matterGetQRPayload(char* out, size_t outLen);
-
-// Get the Matter endpoint ID for a light index (0 if not yet assigned)
-uint16_t matterGetEndpointId(uint8_t index);
-
-// Perform a Matter-only factory reset (preserves WiFi credentials)
+// Unpair from all smart home apps and restart. WiFi credentials and the
+// configuration stay. May be called from any task.
 void matterFactoryReset();
+
+// ── Commands from the smart home app ─────────────────────────────────────────
+
+const MatterSlot& matterSlot(uint8_t slot);
+
+// Get the next command for a lamp or segment, if one is ready
+bool matterTakeLightCommand(uint8_t slot, bool instantOn, LightCommand& command);
+
+// Get a settled preset command for a WLED device: `preset` was switched on or off
+bool matterTakePresetCommand(uint8_t light, uint8_t& preset, bool& on);
+
+// True while a command for this slot waits to be taken
+bool matterHasPending(uint8_t slot);
+
+// ── Reports to the smart home app ────────────────────────────────────────────
+
+void matterReportLight(uint8_t slot, const LightView& view, bool withColor);
+
+// Which preset / playlist a WLED device shows (-1: none)
+void matterReportPresets(uint8_t light, bool powerOn, int preset, int playlist);
+
+// An unreachable device appears as not responding
+void matterReportReachable(uint8_t slot, bool reachable);
+
+// ── Pairing ──────────────────────────────────────────────────────────────────
+
+void matterGetPairingCode(char* out, size_t outLen);
+void matterGetQRPayload(char* out, size_t outLen);

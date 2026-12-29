@@ -3,9 +3,9 @@
  *
  * Provides:
  * - Captive portal AP for initial WiFi setup
- * - Configuration web UI for light definitions with WLED device discovery
+ * - Configuration web UI (the page itself is in web/)
  * - REST API: GET/POST /api/config, POST /api/factory-reset
- * - WLED discovery API: GET /api/wled/discover
+ * - WLED discovery API: GET /api/wled/discover, GET /api/wled/options
  * - Status API: GET /api/status (includes Matter pairing info)
  * - SSE event stream: GET /api/events (replaces polling for live updates)
  *
@@ -21,7 +21,9 @@
 #include "wled_output.h"
 #include "wled_discovery.h"
 #include "matter_manager.h"
-#include "http_json_reader.h"
+#include "web_assets.h"
+#include "web_wled_options.h"
+#include "color_convert.h"
 
 #include <WiFi.h>
 #include <DNSServer.h>
@@ -93,858 +95,15 @@ static String getStaSSID() {
   return ssid;
 }
 
-// ---- HTML served from PROGMEM ----
-static const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Matter WLED Bridge</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231a1a2e'/%3E%3Cpath d='M18 4L8 18h6l-2 10 10-14h-6z' fill='%2300d4ff'/%3E%3C/svg%3E">
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-         background: #1a1a2e; color: #e0e0e0; max-width: 800px; margin: 0 auto; padding: 16px; }
-  h1 { color: #00d4ff; margin-bottom: 8px; font-size: 1.4em; }
-  h2 { color: #aaa; font-size: 1em; margin-bottom: 16px; font-weight: normal; }
-  .card { background: #16213e; border-radius: 8px; padding: 16px; margin-bottom: 12px;
-          border: 1px solid #0f3460; }
-  .status { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
-  .status-item { background: #0f3460; padding: 8px 16px; border-radius: 6px; }
-  .status-item .label { font-size: 0.8em; color: #888; }
-  .status-item .value { font-size: 1.1em; color: #00d4ff; }
-  .light { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; }
-  .light-preview { width: 36px; height: 36px; border-radius: 6px; border: 2px solid #0f3460;
-                   background: #000; flex-shrink: 0; }
-  .light-info { display: flex; flex-direction: column; gap: 4px; }
-  .light-name { font-weight: bold; color: #e0e0e0; }
-  .light-name a:hover { text-decoration: underline; }
-  .light-detail { font-size: 0.85em; color: #888; }
-  .btn { padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer;
-         font-size: 0.9em; color: #fff; }
-  .btn-primary { background: #00d4ff; color: #1a1a2e; }
-  .btn-danger { background: #e74c3c; }
-  .btn-sm { padding: 4px 10px; font-size: 0.8em; }
-  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  input, select { background: #1a1a2e; color: #e0e0e0; border: 1px solid #0f3460;
-                  border-radius: 4px; padding: 6px 10px; font-size: 0.9em; width: 100%; }
-  label { font-size: 0.85em; color: #aaa; display: block; margin-bottom: 4px; }
-  .form-group { margin-bottom: 10px; }
-  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-           background: rgba(0,0,0,0.7); z-index: 100; justify-content: center; align-items: center; }
-  .modal.active { display: flex; }
-  .modal-content { background: #16213e; border-radius: 8px; padding: 24px;
-                   max-width: 500px; width: 90%; border: 1px solid #0f3460;
-                   max-height: 90vh; overflow-y: auto; }
-  .modal-title { font-size: 1.1em; margin-bottom: 16px; color: #00d4ff; }
-  .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
-  .wifi-form { margin-top: 16px; }
-  #lightList { min-height: 40px; }
-  .empty-state { text-align: center; padding: 24px; color: #666; }
-  .actions { display: flex; gap: 8px; margin-top: 16px; }
-  .tag { display: inline-block; padding: 2px 8px; border-radius: 4px;
-         font-size: 0.75em; font-weight: bold; }
-  .tag-rgb { background: #2d1f6e; color: #a78bfa; }
-  .tag-rgbw { background: #1f4e6e; color: #7bc8fa; }
-  .hidden { display: none; }
-  .wled-device { background: #0f3460; border-radius: 6px; padding: 12px; margin: 8px 0;
-                 cursor: pointer; border: 2px solid transparent; transition: border-color 0.2s; }
-  .wled-device:hover { border-color: #00d4ff; }
-  .wled-device.selected { border-color: #00d4ff; background: #1a3a6e; }
-  .wled-device .dev-name { font-weight: bold; color: #e0e0e0; }
-  .wled-device .dev-detail { font-size: 0.85em; color: #888; margin-top: 4px; }
-  .discover-status { text-align: center; padding: 12px; color: #888; font-size: 0.9em; }
-  .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid #888;
-             border-top-color: #00d4ff; border-radius: 50%; animation: spin 0.8s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .pairing-info { background: #0f3460; border-radius: 6px; padding: 12px; margin-top: 8px; font-family: monospace; }
-  .pairing-info .code { font-size: 1.3em; color: #00d4ff; letter-spacing: 2px; }
-  .pairing-info .qr-link { font-size: 0.85em; color: #aaa; margin-top: 4px; }
-  .pairing-info .qr-link a { color: #00d4ff; }
-  #logOutput { background: #0a0a1a; color: #b0ffb0; font-family: 'Courier New', monospace;
-               font-size: 0.78em; border: 1px solid #0f3460; border-radius: 4px; padding: 10px;
-               height: 280px; overflow-y: auto; white-space: pre; word-break: break-all;
-               margin-top: 10px; }
-</style>
-</head>
-<body>
-<h1>Matter WLED Bridge</h1>
-<h2>ESP32-S3 Matter-to-WLED Light Controller</h2>
-
-<div class="status" id="statusBar">
-  <div class="status-item">
-    <div class="label">WiFi</div>
-    <div class="value" id="wifiStatus">...</div>
-  </div>
-  <div class="status-item">
-    <div class="label">Matter</div>
-    <div class="value" id="matterStatus">...</div>
-  </div>
-  <div class="status-item">
-    <div class="label">Lights</div>
-    <div class="value" id="lightCountStatus">0</div>
-  </div>
-</div>
-
-<!-- Matter pairing info -->
-<div class="card" id="pairingCard" style="display:none">
-  <h3 style="color:#00d4ff;margin-bottom:12px">Matter Pairing</h3>
-  <p style="font-size:0.9em;color:#aaa;margin-bottom:8px">Use this code to add the device in Apple Home, Google Home, or Alexa:</p>
-  <div class="pairing-info">
-    <div>Manual code: <span class="code" id="pairingCode">...</span></div>
-    <div class="qr-link" id="qrLink"></div>
-  </div>
-</div>
-
-<!-- WiFi setup (shown in AP mode) -->
-<div class="card" id="wifiSetup" style="display:none">
-  <h3 style="color:#00d4ff;margin-bottom:12px">WiFi Setup</h3>
-  <div class="wifi-form">
-    <div class="form-group">
-      <label>SSID</label>
-      <input type="text" id="wifiSSID" placeholder="Your WiFi network name">
-    </div>
-    <div class="form-group">
-      <label>Password</label>
-      <input type="password" id="wifiPass" placeholder="WiFi password">
-    </div>
-    <button class="btn btn-primary" onclick="saveWifi()">Connect</button>
-  </div>
-</div>
-
-<!-- Lights list -->
-<div class="card">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-    <h3 style="color:#00d4ff">Lights</h3>
-    <button class="btn btn-primary btn-sm" onclick="showAddLight()">+ Add Light</button>
-  </div>
-  <div id="lightList">
-    <div class="empty-state" id="loadingState">Loading configuration...</div>
-  </div>
-</div>
-
-<!-- Actions -->
-<div class="actions">
-  <button class="btn btn-sm" style="background:#0f3460" onclick="restartDevice()">Restart Device</button>
-  <button class="btn btn-sm" style="background:#8b5e00" onclick="matterReset()">Matter Reset</button>
-  <button class="btn btn-danger btn-sm" onclick="factoryReset()">Factory Reset</button>
-</div>
-
-<!-- OTA Firmware Update -->
-<div class="card" style="margin-top:12px">
-  <h3 style="color:#00d4ff;margin-bottom:12px">Firmware Update</h3>
-  <form id="otaForm" method="POST" action="/api/ota" enctype="multipart/form-data">
-    <div class="form-group">
-      <label>Select firmware binary (.bin)</label>
-      <input type="file" name="firmware" accept=".bin" id="otaFile">
-    </div>
-    <button class="btn btn-primary btn-sm" type="button" onclick="uploadOTA()">Upload &amp; Flash</button>
-    <div id="otaProgress" style="margin-top:8px;display:none">
-      <div style="background:#0f3460;border-radius:4px;overflow:hidden;height:24px">
-        <div id="otaBar" style="background:#00d4ff;height:100%;width:0%;transition:width 0.3s"></div>
-      </div>
-      <div id="otaStatus" style="font-size:0.85em;color:#aaa;margin-top:4px">Uploading...</div>
-    </div>
-  </form>
-</div>
-
-<!-- Device Logs -->
-<div class="card" style="margin-top:12px">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-    <h3 style="color:#00d4ff">Device Logs</h3>
-    <div style="display:flex;gap:8px;align-items:center">
-      <label style="display:flex;align-items:center;gap:4px;margin:0;font-size:0.85em;cursor:pointer">
-        <input type="checkbox" id="logAutoRefresh" onchange="toggleLogAutoRefresh()">
-        Auto
-      </label>
-      <button class="btn btn-sm" style="background:#0f3460" onclick="refreshLogs()">Refresh</button>
-      <button class="btn btn-danger btn-sm" onclick="clearLogs()">Clear</button>
-    </div>
-  </div>
-  <div id="logOutput">(click Refresh to load logs)</div>
-</div>
-
-<!-- Usage Reporting Consent Modal -->
-<div class="modal" id="usageModal">
-  <div class="modal-content">
-    <div class="modal-title" id="usageModalTitle">Thank you for installing Matter WiFi WLED Bridge!</div>
-    <p style="color:#ccc;margin-bottom:12px" id="usageModalDesc"></p>
-    <p style="color:#ccc;margin-bottom:12px">Help make Matter WiFi WLED Bridge better by sharing anonymous hardware details like chip type and LED count. This helps us understand how the bridge is used — no personal data or network activity is ever collected.</p>
-    <div style="margin-bottom:16px">
-      <label style="display:flex;align-items:center;gap:8px;color:#ccc;cursor:pointer;margin-bottom:0">
-        <input type="checkbox" id="usageSaveChoice">
-        <span>Save my choice for future updates</span>
-      </label>
-    </div>
-    <div class="modal-actions">
-      <button class="btn" style="background:#444" onclick="usageRespond(false)">Skip</button>
-      <button class="btn btn-primary" onclick="usageRespond(true)">Report update</button>
-    </div>
-  </div>
-</div>
-
-<!-- Presets Modal -->
-<div class="modal" id="presetModal">
-  <div class="modal-content" style="max-height:85vh;overflow-y:auto">
-    <div class="modal-title" id="presetTitle">Presets</div>
-    <p style="color:#aaa;font-size:0.9em;margin-bottom:12px">Selected presets appear as switches in your smart home app. Switching one off turns the light off.</p>
-    <div id="presetList"></div>
-    <div id="presetCount" style="color:#aaa;font-size:0.85em;margin-top:8px"></div>
-    <div class="modal-actions">
-      <button class="btn" style="background:#444" onclick="closePresets()">Cancel</button>
-      <button class="btn btn-primary" id="presetSave" onclick="savePresets()">Save</button>
-    </div>
-  </div>
-</div>
-
-<!-- Add/Edit Light Modal -->
-<div class="modal" id="lightModal">
-  <div class="modal-content">
-    <div class="modal-title" id="modalTitle">Add Light</div>
-    <input type="hidden" id="editIndex" value="-1">
-    <div class="form-group">
-      <label>Name</label>
-      <input type="text" id="lightName" placeholder="e.g. Living Room Strip">
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>Type</label>
-        <select id="lightType">
-          <option value="RGB">RGB</option>
-          <option value="RGBW">RGBW</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>WLED Port</label>
-        <input type="number" id="wledPort" min="1" max="65535" value="80">
-      </div>
-    </div>
-    <div class="form-group">
-      <label>WLED Device IP / Hostname</label>
-      <input type="text" id="wledHost" placeholder="e.g. 192.168.1.50 or wled-abcdef.local">
-    </div>
-
-    <!-- WLED Discovery section -->
-    <div style="margin-top:12px;padding-top:12px;border-top:1px solid #0f3460">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <label style="margin:0">Or discover WLED devices on network:</label>
-        <button class="btn btn-sm" style="background:#0f3460" onclick="discoverWled()" id="discoverBtn">Scan</button>
-      </div>
-      <div id="discoveryResults">
-        <div class="discover-status" id="discoveryStatus">Click "Scan" to find WLED devices</div>
-      </div>
-    </div>
-
-    <div class="modal-actions">
-      <button class="btn" style="background:#444" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="saveLight()">Save</button>
-    </div>
-  </div>
-</div>
-
-<script>
-let config = { lights: [] };
-let isApMode = false;
-let selectedMac = '';  // MAC from WLED discovery selection
-
-// ---- Shared status/light-state apply functions (used by SSE + polling) ----
-
-function applyStatus(s) {
-  document.getElementById('wifiStatus').textContent = s.wifi || 'Unknown';
-  document.getElementById('matterStatus').textContent = s.matter || 'Unknown';
-  isApMode = s.apMode || false;
-  document.getElementById('wifiSetup').style.display = isApMode ? 'block' : 'none';
-
-  // Show pairing info when Matter is running
-  const pairingCard = document.getElementById('pairingCard');
-  if (s.pairingCode) {
-    pairingCard.style.display = 'block';
-    document.getElementById('pairingCode').textContent = s.pairingCode;
-    if (s.qrPayload) {
-      const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(s.qrPayload);
-      document.getElementById('qrLink').innerHTML =
-        'QR: <a href="' + qrUrl + '" target="_blank">' + escHtml(s.qrPayload) + '</a>';
-    }
-  } else {
-    pairingCard.style.display = 'none';
-  }
-}
-
-function applyLightStates(data) {
-  const lights = data.lights || [];
-  for (let i = 0; i < lights.length; i++) {
-    const el = document.getElementById('preview-' + i);
-    if (!el) continue;
-    const l = lights[i];
-    if (l.on) {
-      const pw = l.w || 0;
-      const pr = Math.min(255, l.r + pw);
-      const pg = Math.min(255, l.g + pw);
-      const pb = Math.min(255, l.b + pw);
-      el.style.background = 'rgb(' + pr + ',' + pg + ',' + pb + ')';
-      el.style.boxShadow = '0 0 8px rgba(' + pr + ',' + pg + ',' + pb + ',0.5)';
-    } else {
-      el.style.background = '#111';
-      el.style.boxShadow = 'none';
-    }
-  }
-}
-
-async function loadStatus() {
-  try {
-    const r = await fetch('/api/status');
-    const s = await r.json();
-    applyStatus(s);
-  } catch(e) {
-    document.getElementById('wifiStatus').textContent = 'AP Mode';
-    document.getElementById('wifiSetup').style.display = 'block';
-    isApMode = true;
-  }
-}
-
-async function loadConfig() {
-  try {
-    const r = await fetch('/api/config');
-    config = await r.json();
-    renderLights();
-  } catch(e) {
-    console.error('Failed to load config:', e);
-  }
-}
-
-async function loadLightStates() {
-  try {
-    const r = await fetch('/api/lights/state');
-    const data = await r.json();
-    applyLightStates(data);
-  } catch(e) { /* ignore */ }
-}
-
-function renderLights() {
-  const list = document.getElementById('lightList');
-  document.getElementById('lightCountStatus').textContent = config.lights.length;
-
-  if (config.lights.length === 0) {
-    list.innerHTML = '<div class="empty-state" id="emptyState">No lights configured. Add one to get started.</div>';
-    return;
-  }
-
-  list.innerHTML = config.lights.map((l, i) => {
-    const tagClass = l.type === 'RGBW' ? 'tag-rgbw' : 'tag-rgb';
-    return `<div class="card light">
-      <div class="light-preview" id="preview-${i}"></div>
-      <div class="light-info">
-        <div class="light-name">${l.wledHost ? `<a href="http://${escAttr(l.wledHost)}:${l.wledPort || 80}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none" title="Open WLED UI">${escHtml(l.name)}</a>` : escHtml(l.name)} <span class="tag ${tagClass}">${l.type}</span></div>
-        <div class="light-detail">${escHtml(l.wledHost || '(not set)')}:${l.wledPort || 80}</div>
-      </div>
-      <div>
-        <button class="btn btn-sm" style="background:#0f3460" onclick="showPresets(${i})">Presets${(l.presets || []).length ? ' (' + l.presets.length + ')' : ''}</button>
-        <button class="btn btn-sm" style="background:#0f3460" onclick="editLight(${i})">Edit</button>
-        <button class="btn btn-danger btn-sm" onclick="deleteLight(${i})">Del</button>
-      </div>
-    </div>`;
-  }).join('');
-}
-
-function escHtml(s) {
-  const d = document.createElement('div');
-  d.textContent = s;
-  return d.innerHTML;
-}
-
-function showAddLight() {
-  document.getElementById('modalTitle').textContent = 'Add Light';
-  document.getElementById('editIndex').value = -1;
-  document.getElementById('lightName').value = 'Light ' + (config.lights.length + 1);
-  document.getElementById('lightType').value = 'RGB';
-  document.getElementById('wledHost').value = '';
-  document.getElementById('wledPort').value = 80;
-  selectedMac = '';
-  clearDiscovery();
-  document.getElementById('lightModal').classList.add('active');
-}
-
-function editLight(i) {
-  const l = config.lights[i];
-  document.getElementById('modalTitle').textContent = 'Edit Light';
-  document.getElementById('editIndex').value = i;
-  document.getElementById('lightName').value = l.name;
-  document.getElementById('lightType').value = l.type;
-  document.getElementById('wledHost').value = l.wledHost || '';
-  document.getElementById('wledPort').value = l.wledPort || 80;
-  selectedMac = l.mac || '';
-  clearDiscovery();
-  document.getElementById('lightModal').classList.add('active');
-}
-
-function closeModal() {
-  document.getElementById('lightModal').classList.remove('active');
-}
-
-function clearDiscovery() {
-  document.getElementById('discoveryResults').innerHTML =
-    '<div class="discover-status" id="discoveryStatus">Click "Scan" to find WLED devices</div>';
-}
-
-async function discoverWled() {
-  const btn = document.getElementById('discoverBtn');
-  const results = document.getElementById('discoveryResults');
-  btn.disabled = true;
-  btn.textContent = 'Scanning...';
-  results.innerHTML = '<div class="discover-status"><span class="spinner"></span> Scanning network for WLED devices...</div>';
-
-  try {
-    const r = await fetch('/api/wled/discover');
-    const data = await r.json();
-    const devices = data.devices || [];
-
-    if (devices.length === 0) {
-      results.innerHTML = '<div class="discover-status">No WLED devices found. Make sure they are on the same network.</div>';
-    } else {
-      results.innerHTML = devices.map((d, i) => {
-        const preferHost = d.hostname || d.host;
-        return `<div class="wled-device" onclick="selectWledDevice(this, '${escAttr(preferHost)}', ${d.port}, '${escAttr(d.name)}', ${d.isRGBW ? 'true' : 'false'}, '${escAttr(d.mac || '')}')">
-          <div class="dev-name">${escHtml(d.name)}</div>
-          <div class="dev-detail">${escHtml(d.hostname || '')}${d.hostname ? ' (' + escHtml(d.host) + ')' : escHtml(d.host)}:${d.port} | ${d.ledCount} LEDs | ${d.isRGBW ? 'RGBW' : 'RGB'} | v${escHtml(d.version)}</div>
-        </div>`;
-      }).join('');
-    }
-  } catch(e) {
-    results.innerHTML = '<div class="discover-status" style="color:#e74c3c">Discovery failed: ' + escHtml(e.message) + '</div>';
-  }
-
-  btn.disabled = false;
-  btn.textContent = 'Scan';
-}
-
-function escAttr(s) {
-  return s.replace(/'/g, "\\'").replace(/"/g, '&quot;');
-}
-
-function selectWledDevice(el, host, port, name, isRGBW, mac) {
-  document.querySelectorAll('.wled-device').forEach(d => d.classList.remove('selected'));
-  el.classList.add('selected');
-  document.getElementById('wledHost').value = host;
-  document.getElementById('wledPort').value = port;
-  document.getElementById('lightType').value = isRGBW ? 'RGBW' : 'RGB';
-  selectedMac = mac || '';
-  const nameField = document.getElementById('lightName');
-  if (nameField.value.match(/^Light \d+$/)) {
-    nameField.value = name;
-  }
-}
-
-async function saveLight() {
-  const idx = parseInt(document.getElementById('editIndex').value);
-  const light = {
-    name: document.getElementById('lightName').value || 'Light',
-    type: document.getElementById('lightType').value,
-    wledHost: document.getElementById('wledHost').value.trim(),
-    wledPort: parseInt(document.getElementById('wledPort').value) || 80,
-    mac: selectedMac,
-  };
-
-  if (!light.wledHost) {
-    alert('Please enter a WLED device IP or hostname, or use discovery to find one.');
-    return;
-  }
-
-  if (idx >= 0) {
-    // Preserve existing MAC if not overridden by a new discovery selection
-    if (!light.mac && config.lights[idx].mac) {
-      light.mac = config.lights[idx].mac;
-    }
-    light.presets = config.lights[idx].presets || [];
-    config.lights[idx] = light;
-  } else {
-    config.lights.push(light);
-  }
-
-  closeModal();
-  if (await postConfig()) restartDevice(RESTART_QUESTION);
-  renderLights();
-}
-
-async function deleteLight(i) {
-  if (!confirm('Delete "' + config.lights[i].name + '"?')) return;
-  config.lights.splice(i, 1);
-  if (await postConfig()) restartDevice(RESTART_QUESTION);
-  renderLights();
-}
-
-const RESTART_QUESTION = 'Saved. The bridge must restart before this works. Restart now?';
-
-async function postConfig() {
-  try {
-    const r = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lights: config.lights })
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    await loadConfig();  // picks up the endpoint IDs given to new presets
-  } catch(e) {
-    alert('Failed to save configuration');
-    return false;
-  }
-  return true;
-}
-
-// ---- Presets as switches ----
-let presetLight = -1;
-let presetRows = [];
-
-async function showPresets(i) {
-  presetLight = i;
-  presetRows = [];
-  const l = config.lights[i];
-  const list = document.getElementById('presetList');
-  document.getElementById('presetTitle').textContent = 'Presets of ' + l.name;
-  document.getElementById('presetCount').textContent = '';
-  document.getElementById('presetSave').disabled = true;
-  list.innerHTML = '<div class="discover-status"><span class="spinner"></span> Reading presets from WLED...</div>';
-  document.getElementById('presetModal').classList.add('active');
-
-  try {
-    const r = await fetch('/api/wled/presets?light=' + i);
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
-    if (presetLight !== i) return;  // closed or reopened meanwhile
-
-    const chosen = l.presets || [];
-    presetRows = data.presets.map(p => {
-      const c = chosen.find(x => x.id === p.id);
-      return { id: p.id, wledName: p.name, on: !!c, name: c ? c.name : p.name.slice(0, 32), ep: c ? c.ep : 0 };
-    });
-    // Keep selected presets that no longer exist in WLED visible
-    chosen.filter(c => !presetRows.some(p => p.id === c.id)).forEach(c =>
-      presetRows.push({ id: c.id, wledName: c.name + ' (not in WLED)', on: true, name: c.name, ep: c.ep }));
-    renderPresets();
-  } catch(e) {
-    if (presetLight === i) {
-      list.innerHTML = '<div class="discover-status" style="color:#e74c3c">Could not read presets: ' + escHtml(e.message) + '</div>';
-    }
-  }
-}
-
-function renderPresets() {
-  const list = document.getElementById('presetList');
-  list.textContent = '';
-  if (presetRows.length === 0) {
-    list.innerHTML = '<div class="discover-status">This WLED has no presets yet. Save one in WLED first.</div>';
-  }
-  presetRows.forEach(p => {
-    const row = document.createElement('div');
-    row.style.cssText = 'padding:8px 0;border-bottom:1px solid #0f3460';
-    const label = document.createElement('label');
-    label.style.cssText = 'display:flex;align-items:center;gap:8px;margin:0;color:#eee;cursor:pointer';
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.checked = p.on;
-    box.style.width = 'auto';
-    const text = document.createElement('span');
-    text.textContent = p.id + ': ' + p.wledName;
-    label.append(box, text);
-    const name = document.createElement('input');
-    name.type = 'text';
-    name.maxLength = 32;
-    name.value = p.name;
-    name.setAttribute('aria-label', 'Name in smart home app');
-    name.style.marginTop = '6px';
-    name.style.display = p.on ? '' : 'none';
-    name.oninput = () => { p.name = name.value; };
-    box.onchange = () => {
-      p.on = box.checked;
-      name.style.display = p.on ? '' : 'none';
-      updatePresetCount();
-    };
-    row.append(label, name);
-    list.append(row);
-  });
-  updatePresetCount();
-}
-
-function updatePresetCount() {
-  const others = config.lights.reduce((n, l, i) => n + (i === presetLight ? 0 : (l.presets || []).length), 0);
-  const total = others + presetRows.filter(p => p.on).length;
-  const max = config.maxPresets || 8;
-  document.getElementById('presetCount').textContent = total + ' of ' + max + ' used (all lights together)';
-  document.getElementById('presetSave').disabled = total > max;
-}
-
-function closePresets() {
-  presetLight = -1;
-  document.getElementById('presetModal').classList.remove('active');
-}
-
-async function savePresets() {
-  const l = config.lights[presetLight];
-  l.presets = presetRows.filter(p => p.on).map(p =>
-    ({ id: p.id, name: p.name.trim() || p.wledName.slice(0, 32), ep: p.ep }));
-  closePresets();
-  if (await postConfig()) restartDevice(RESTART_QUESTION);
-}
-
-async function saveWifi() {
-  const ssid = document.getElementById('wifiSSID').value;
-  const pass = document.getElementById('wifiPass').value;
-  if (!ssid) { alert('Please enter SSID'); return; }
-
-  try {
-    await fetch('/api/wifi', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ssid, password: pass })
-    });
-    alert('WiFi credentials saved. The device will now restart and connect to your network.');
-  } catch(e) {
-    alert('Failed to save WiFi settings');
-  }
-}
-
-async function factoryReset() {
-  if (!confirm('This will erase all configuration including WiFi, Matter pairing, and light settings. Continue?')) return;
-  try {
-    await fetch('/api/factory-reset', { method: 'POST' });
-    alert('Factory reset complete. Device will restart.');
-  } catch(e) {
-    alert('Failed to factory reset');
-  }
-}
-
-async function matterReset() {
-  if (!confirm('This will unpair the device from all Matter controllers (Apple Home, Google Home, etc). WiFi and light settings are preserved. Continue?')) return;
-  try {
-    await fetch('/api/matter-reset', { method: 'POST' });
-    alert('Matter reset complete. Device will restart and can be re-paired.');
-  } catch(e) {
-    alert('Failed to reset Matter');
-  }
-}
-
-async function restartDevice(question) {
-  if (!confirm(question || 'Restart the device?')) return;
-  try {
-    await fetch('/api/restart', { method: 'POST' });
-    document.getElementById('wifiStatus').textContent = 'Restarting...';
-    document.getElementById('matterStatus').textContent = '...';
-  } catch(e) { /* expected - device is restarting */ }
-}
-
-function uploadOTA() {
-  const fileInput = document.getElementById('otaFile');
-  if (!fileInput.files.length) { alert('Please select a firmware file'); return; }
-  if (!confirm('Upload and flash firmware? The device will restart after flashing.')) return;
-
-  const file = fileInput.files[0];
-  const formData = new FormData();
-  formData.append('firmware', file);
-
-  const xhr = new XMLHttpRequest();
-  const progress = document.getElementById('otaProgress');
-  const bar = document.getElementById('otaBar');
-  const status = document.getElementById('otaStatus');
-
-  progress.style.display = 'block';
-  status.textContent = 'Uploading...';
-  bar.style.width = '0%';
-
-  xhr.upload.addEventListener('progress', function(e) {
-    if (e.lengthComputable) {
-      const pct = Math.round((e.loaded / e.total) * 100);
-      bar.style.width = pct + '%';
-      status.textContent = 'Uploading: ' + pct + '%';
-    }
-  });
-
-  xhr.addEventListener('load', function() {
-    if (xhr.status === 200) {
-      bar.style.width = '100%';
-      status.textContent = 'Flashing complete! Device is restarting...';
-      status.style.color = '#00d4ff';
-    } else {
-      status.textContent = 'Upload failed: ' + xhr.responseText;
-      status.style.color = '#e74c3c';
-    }
-  });
-
-  xhr.addEventListener('error', function() {
-    status.textContent = 'Upload failed (network error)';
-    status.style.color = '#e74c3c';
-  });
-
-  xhr.open('POST', '/api/ota');
-  xhr.send(formData);
-}
-
-// Poll helpers (fallback when SSE is unavailable)
-function pollStatus() {
-  loadStatus().finally(() => setTimeout(pollStatus, 5000));
-}
-function pollLightStates() {
-  loadLightStates().finally(() => setTimeout(pollLightStates, 2000));
-}
-
-// ---- SSE (Server-Sent Events) with polling fallback ----
-let evtSource = null;
-let useSSE = true;
-
-function startSSE() {
-  if (evtSource) { evtSource.close(); evtSource = null; }
-
-  evtSource = new EventSource('/api/events');
-
-  evtSource.addEventListener('status', function(e) {
-    try { applyStatus(JSON.parse(e.data)); } catch(err) {}
-  });
-
-  evtSource.addEventListener('lightstate', function(e) {
-    try { applyLightStates(JSON.parse(e.data)); } catch(err) {}
-  });
-
-  evtSource.onerror = function() {
-    // EventSource auto-reconnects, but if it keeps failing fall back to polling
-    if (evtSource.readyState === EventSource.CLOSED) {
-      console.warn('SSE closed, falling back to polling');
-      useSSE = false;
-      evtSource.close();
-      evtSource = null;
-      setTimeout(pollStatus, 5000);
-      setTimeout(pollLightStates, 2000);
-    }
-  };
-}
-
-// ---- Usage Reporting ----
-let usageInfo = null;
-
-async function checkUsageReport() {
-  if (isApMode) return; // no internet access in AP mode
-  try {
-    const r = await fetch('/api/usage-info');
-    usageInfo = await r.json();
-    if (usageInfo.alwaysReport) {
-      await sendUsageReport(usageInfo);
-      await saveUsageConsent(true, true);
-    } else if (usageInfo.shouldPrompt) {
-      showUsagePrompt(usageInfo);
-    }
-  } catch(e) {
-    console.log('Usage check failed:', e);
-  }
-}
-
-function showUsagePrompt(info) {
-  const isInstall = !info.previousVersion || info.previousVersion === '0.0.0';
-  document.getElementById('usageModalTitle').textContent = isInstall
-    ? 'Thank you for installing Matter WiFi WLED Bridge!'
-    : 'Matter WiFi WLED Bridge updated!';
-  document.getElementById('usageModalDesc').textContent = isInstall
-    ? 'You are running version ' + info.version + '.'
-    : 'Updated from ' + info.previousVersion + ' to ' + info.version + '.';
-  document.getElementById('usageModal').classList.add('active');
-}
-
-async function usageRespond(consent) {
-  document.getElementById('usageModal').classList.remove('active');
-  const remember = document.getElementById('usageSaveChoice').checked;
-  if (consent && usageInfo) {
-    try { await sendUsageReport(usageInfo); } catch(e) { console.log('Usage report failed:', e); }
-  }
-  await saveUsageConsent(consent, remember);
-}
-
-async function sendUsageReport(info) {
-  const payload = {
-    deviceId:         info.deviceId,
-    version:          info.version,
-    previousVersion:  info.previousVersion,
-    releaseName:      info.releaseName,
-    chip:             info.chip,
-    ledCount:         info.ledCount,
-    isMatrix:         info.isMatrix,
-    bootloaderSHA256: info.bootloaderSHA256,
-    brand:            info.brand,
-    flashSize:        info.flashSize,
-    repo:             info.repo,
-    integrations:     info.integrations
-  };
-  await fetch('https://usage.wled.me/api/usage/upgrade', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-}
-
-async function saveUsageConsent(consent, remember) {
-  try {
-    await fetch('/api/usage-consent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ consent, remember })
-    });
-  } catch(e) { console.log('Failed to save consent:', e); }
-}
-
-// ---- Device Logs ----
-let logAutoTimer = null;
-
-async function refreshLogs() {
-  const el = document.getElementById('logOutput');
-  try {
-    const r = await fetch('/api/logs');
-    const text = await r.text();
-    el.textContent = text;
-    el.scrollTop = el.scrollHeight;
-  } catch(e) {
-    el.textContent = 'Failed to load logs: ' + e.message;
-  }
-}
-
-async function clearLogs() {
-  try {
-    await fetch('/api/logs/clear', { method: 'POST' });
-    document.getElementById('logOutput').textContent = '(log buffer cleared)';
-  } catch(e) {
-    alert('Failed to clear logs: ' + e.message);
-  }
-}
-
-function toggleLogAutoRefresh() {
-  if (document.getElementById('logAutoRefresh').checked) {
-    refreshLogs();
-    logAutoTimer = setInterval(refreshLogs, 3000);
-  } else {
-    clearInterval(logAutoTimer);
-    logAutoTimer = null;
-  }
-}
-
-// Initial load - fetch config and status, then start SSE
-Promise.all([loadStatus(), loadConfig()]).then(() => {
-  document.getElementById('loadingState')?.remove();
-  checkUsageReport();
-  if (useSSE) {
-    startSSE();
-  } else {
-    setTimeout(pollStatus, 5000);
-    setTimeout(pollLightStates, 2000);
-  }
-});
-</script>
-</body>
-</html>
-)rawliteral";
+static const int MAX_BODY_LENGTH = 12288;
 
 // ---- Helper: read full POST body from esp_http_server request ----
 static String readRequestBody(httpd_req_t *req) {
   int contentLen = req->content_len;
   if (contentLen <= 0) return String();
 
-  // Cap to a reasonable size to avoid OOM
-  if (contentLen > 8192) contentLen = 8192;
+  // Avoid running out of memory. The largest valid request is a full config.
+  if (contentLen > MAX_BODY_LENGTH) return String();
 
   String body;
   body.reserve(contentLen);
@@ -1005,66 +164,21 @@ static void saveWifiCreds(const String& ssid, const String& pass) {
 // GET / — Serve the main page
 static esp_err_t handleRoot(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/html");
-  return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+  httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+  return httpd_resp_send(req, reinterpret_cast<const char*>(WEB_PAGE_GZ), sizeof(WEB_PAGE_GZ));
 }
+
+static String buildStatusJson();
+static String buildLightStateJson();
 
 // GET /api/status
 static esp_err_t handleStatus(httpd_req_t *req) {
-  JsonDocument doc;
-  doc["wifi"] = isWiFiConnected() ? getStaSSID() : "Not connected";
-  if (isWiFiConnected()) {
-    doc["ip"] = getStaIPString();
-  }
-  doc["apMode"] = apMode;
-
-  if (configStore.getLightCount() == 0) {
-    doc["matter"] = "Disabled - no lights configured";
-  } else if (matterIsStarted()) {
-    doc["matter"] = "Running";
-  } else {
-    doc["matter"] = "Waiting for WiFi...";
-  }
-
-  doc["lightCount"] = configStore.getLightCount();
-
-  // Include pairing info if Matter is set up
-  if (matterIsStarted()) {
-    char code[13];
-    matterGetPairingCode(code, sizeof(code));
-    doc["pairingCode"] = code;
-
-    char qr[28];
-    matterGetQRPayload(qr, sizeof(qr));
-    doc["qrPayload"] = qr;
-  }
-
-  String json;
-  serializeJson(doc, json);
-  return sendJson(req, json);
+  return sendJson(req, buildStatusJson());
 }
 
 // GET /api/lights/state
 static esp_err_t handleLightState(httpd_req_t *req) {
-  JsonDocument doc;
-  JsonArray arr = doc["lights"].to<JsonArray>();
-  uint8_t count = configStore.getLightCount();
-  for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
-    JsonObject obj = arr.add<JsonObject>();
-    obj["on"] = st.powerOn;
-    obj["bri"] = st.brightness;
-    obj["epId"] = matterGetEndpointId(i);
-    float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
-    obj["r"] = static_cast<uint8_t>(st.red * briScale);
-    obj["g"] = static_cast<uint8_t>(st.green * briScale);
-    obj["b"] = static_cast<uint8_t>(st.blue * briScale);
-    obj["w"] = static_cast<uint8_t>(st.white * briScale);
-    obj["x"] = serialized(String(st.colorX, 4));
-    obj["y"] = serialized(String(st.colorY, 4));
-  }
-  String json;
-  serializeJson(doc, json);
-  return sendJson(req, json);
+  return sendJson(req, buildLightStateJson());
 }
 
 // GET /api/wled/discover
@@ -1083,6 +197,7 @@ static esp_err_t handleWledDiscover(httpd_req_t *req) {
     obj["mac"] = dev.mac;
     obj["ledCount"] = dev.ledCount;
     obj["isRGBW"] = dev.isRGBW;
+    obj["type"] = dev.hasCCT ? "RGBCCT" : dev.isRGBW ? "RGBW" : "RGB";
     obj["version"] = dev.version;
   }
 
@@ -1091,57 +206,21 @@ static esp_err_t handleWledDiscover(httpd_req_t *req) {
   return sendJson(req, json);
 }
 
-// GET /api/wled/presets?light=<index> — names of the presets stored in a WLED
-static esp_err_t handleWledPresets(httpd_req_t *req) {
-  char query[32] = {};
-  char value[8] = {};
-  int index = -1;
-  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
-      httpd_query_key_value(query, "light", value, sizeof(value)) == ESP_OK) {
-    index = atoi(value);
+// GET /api/wled/options?host=<host>&port=<port> - what a WLED device can share
+static esp_err_t handleWledOptions(httpd_req_t *req) {
+  char query[128] = {};
+  char host[64] = {};
+  char port[8] = "80";
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "host", host, sizeof(host)) != ESP_OK) {
+    return sendJsonError(req, 400, "Unknown device");
   }
-  if (index < 0 || index >= configStore.getLightCount()) {
-    return sendJsonError(req, 400, "Unknown light");
-  }
-
-  LightConfig cfg = configStore.getLight(index);
-  char url[128];
-  snprintf(url, sizeof(url), "http://%s:%u/presets.json", cfg.wledHost, cfg.wledPort);
-
-  esp_http_client_config_t config = {};
-  config.url = url;
-  config.method = HTTP_METHOD_GET;
-  config.timeout_ms = 5000;
-  esp_http_client_handle_t client = esp_http_client_init(&config);
-  if (!client) return sendJsonError(req, 500, "Out of memory");
-
-  bool ok = false;
-  JsonDocument presets;
-  if (esp_http_client_open(client, 0) == ESP_OK &&
-      esp_http_client_fetch_headers(client) >= 0 &&
-      esp_http_client_get_status_code(client) == 200) {
-    JsonDocument filter;
-    filter["*"]["n"] = true;
-    HttpJsonReader reader(client);
-    ok = !deserializeJson(presets, reader, DeserializationOption::Filter(filter),
-                          DeserializationOption::NestingLimit(20));
-  }
-  esp_http_client_close(client);
-  esp_http_client_cleanup(client);
-  if (!ok) return sendJsonError(req, 500, "No valid answer from the WLED device");
+  httpd_query_key_value(query, "port", port, sizeof(port));
 
   JsonDocument doc;
-  JsonArray arr = doc["presets"].to<JsonArray>();
-  for (JsonPairConst kv : presets.as<JsonObjectConst>()) {
-    int id = atoi(kv.key().c_str());
-    if (id < 1 || id > 250) continue;
-    JsonObject p = arr.add<JsonObject>();
-    p["id"] = id;
-    const char* name = kv.value()["n"] | "";
-    if (name[0] != '\0') p["name"] = name;
-    else p["name"] = String("Preset ") + String(id);
+  if (!readWledOptions(host, atoi(port), doc)) {
+    return sendJsonError(req, 500, "This WLED device doesn't answer");
   }
-
   String json;
   serializeJson(doc, json);
   return sendJson(req, json);
@@ -1161,10 +240,8 @@ static esp_err_t handleConfigGet(httpd_req_t *req) {
 static esp_err_t handleConfigPost(httpd_req_t *req) {
   String body = readRequestBody(req);
   if (body.length() == 0) {
-    return sendJsonError(req, 400, "No body");
+    return sendJsonError(req, 400, "The configuration is missing or too large");
   }
-
-  ESP_LOGI("Web", "POST /api/config body (%d bytes): %s", body.length(), body.c_str());
 
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, body);
@@ -1178,15 +255,13 @@ static esp_err_t handleConfigPost(httpd_req_t *req) {
     return sendJson(req, resp);
   }
 
-  if (configStore.fromJson(doc)) {
-    configStore.save();
-    ESP_LOGI("Web", "Config saved: %d lights", configStore.getLightCount());
-    matterReconfigure();
-    return sendJson(req, "{\"ok\":true}");
-  } else {
-    ESP_LOGE("Web", "fromJson failed");
-    return sendJsonError(req, 400, "Invalid config - 'lights' array not found");
+  const char* error = configStore.replaceFromJson(doc.as<JsonVariantConst>());
+  if (error) {
+    ESP_LOGW("Web", "Config rejected: %s", error);
+    return sendJsonError(req, 400, error);
   }
+  ESP_LOGI("Web", "Config saved: %d WLED devices", configStore.getLightCount());
+  return sendJson(req, "{\"ok\":true}");
 }
 
 // POST /api/wifi
@@ -1279,6 +354,12 @@ static esp_err_t handleLogsClear(httpd_req_t *req) {
   return sendJson(req, "{\"ok\":true}");
 }
 
+// Leaves the network to the upload, also when that fails halfway
+struct WledTrafficPause {
+  WledTrafficPause() { wledOutput.pause(); }
+  ~WledTrafficPause() { wledOutput.resume(); }
+};
+
 // POST /api/ota — multipart firmware upload
 static esp_err_t handleOta(httpd_req_t *req) {
   int contentLen = req->content_len;
@@ -1288,7 +369,7 @@ static esp_err_t handleOta(httpd_req_t *req) {
   }
 
   ESP_LOGI("OTA", "OTA upload start (%d bytes)", contentLen);
-  wledOutput.stop();
+  WledTrafficPause pause;
 
   // Extract multipart boundary from Content-Type header
   char contentType[128] = {0};
@@ -1449,12 +530,13 @@ struct StatusSnapshot {
   bool     connected;
   bool     apMode;
   bool     matterStarted;
-  bool     matterCommissioned;
   uint8_t  lightCount;
 };
 
 // Compact light state snapshot for change detection (avoids full JSON compare)
 struct LightSnapshot {
+  bool    known;
+  bool    reachable;
   bool    powerOn;
   uint8_t brightness;
   uint8_t r, g, b, w;
@@ -1484,10 +566,12 @@ static String buildStatusJson() {
   } else if (matterIsStarted()) {
     doc["matter"] = "Running";
   } else {
-    doc["matter"] = "Waiting for WiFi...";
+    doc["matter"] = isWiFiConnected() ? "Disabled - nothing shared yet" : "Waiting for WiFi...";
   }
 
   doc["lightCount"] = configStore.getLightCount();
+  doc["freeHeap"] = esp_get_free_heap_size();
+  doc["minFreeHeap"] = esp_get_minimum_free_heap_size();
 
   if (matterIsStarted()) {
     char code[13];
@@ -1504,24 +588,49 @@ static String buildStatusJson() {
   return json;
 }
 
+// What a WLED device shows right now, as RGBW with the brightness applied.
+// Zeroed while its state is unknown.
+static LightSnapshot takeLampSnapshot(uint8_t light) {
+  LightSnapshot snapshot = {};
+  snapshot.reachable = wledOutput.isReachable(light);
+  LightView view;
+  if (!wledOutput.getLampView(light, view)) return snapshot;
+
+  snapshot.known = true;
+  snapshot.powerOn = view.on;
+  if (!view.on) return snapshot;
+  if (view.mirek != 0) {
+    mirekToRGB(view.mirek, view.color.r, view.color.g, view.color.b);
+    view.color.w = 0;
+  }
+  snapshot.brightness = view.level;
+  snapshot.r = view.color.r * view.level / 254;
+  snapshot.g = view.color.g * view.level / 254;
+  snapshot.b = view.color.b * view.level / 254;
+  snapshot.w = view.color.w * view.level / 254;
+  return snapshot;
+}
+
 // Build a lightstate SSE data payload (same fields as GET /api/lights/state)
 static String buildLightStateJson() {
   JsonDocument doc;
   JsonArray arr = doc["lights"].to<JsonArray>();
   uint8_t count = configStore.getLightCount();
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    LightSnapshot lamp = takeLampSnapshot(i);
+    uint16_t x, y;
+    rgbToXY(min(255, lamp.r + lamp.w), min(255, lamp.g + lamp.w), min(255, lamp.b + lamp.w), x, y);
     JsonObject obj = arr.add<JsonObject>();
-    obj["on"] = st.powerOn;
-    obj["bri"] = st.brightness;
-    obj["epId"] = matterGetEndpointId(i);
-    float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
-    obj["r"] = static_cast<uint8_t>(st.red * briScale);
-    obj["g"] = static_cast<uint8_t>(st.green * briScale);
-    obj["b"] = static_cast<uint8_t>(st.blue * briScale);
-    obj["w"] = static_cast<uint8_t>(st.white * briScale);
-    obj["x"] = serialized(String(st.colorX, 4));
-    obj["y"] = serialized(String(st.colorY, 4));
+    obj["known"] = lamp.known;
+    obj["reachable"] = lamp.reachable;
+    obj["on"] = lamp.powerOn;
+    obj["bri"] = lamp.brightness;
+    obj["r"] = lamp.r;
+    obj["g"] = lamp.g;
+    obj["b"] = lamp.b;
+    obj["w"] = lamp.w;
+    obj["x"] = serialized(String(x / 65279.0f, 4));
+    obj["y"] = serialized(String(y / 65279.0f, 4));
   }
   String json;
   serializeJson(doc, json);
@@ -1534,7 +643,6 @@ static StatusSnapshot takeStatusSnapshot() {
   s.connected          = isWiFiConnected();
   s.apMode             = apMode;
   s.matterStarted      = matterIsStarted();
-  s.matterCommissioned = matterIsCommissioned();
   s.lightCount         = configStore.getLightCount();
   return s;
 }
@@ -1543,21 +651,11 @@ static bool statusChanged(const StatusSnapshot& a, const StatusSnapshot& b) {
   return a.connected != b.connected
       || a.apMode != b.apMode
       || a.matterStarted != b.matterStarted
-      || a.matterCommissioned != b.matterCommissioned
       || a.lightCount != b.lightCount;
 }
 
 static void takeLightSnapshot(LightSnapshot* out, uint8_t count) {
-  for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
-    float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
-    out[i].powerOn    = st.powerOn;
-    out[i].brightness = st.brightness;
-    out[i].r = static_cast<uint8_t>(st.red * briScale);
-    out[i].g = static_cast<uint8_t>(st.green * briScale);
-    out[i].b = static_cast<uint8_t>(st.blue * briScale);
-    out[i].w = static_cast<uint8_t>(st.white * briScale);
-  }
+  for (uint8_t i = 0; i < count; i++) out[i] = takeLampSnapshot(i);
 }
 
 static bool lightsChanged(const LightSnapshot* a, const LightSnapshot* b, uint8_t count) {
@@ -1790,14 +888,14 @@ static void setupRoutes() {
   };
   httpd_register_uri_handler(httpServer, &discoverUri);
 
-  // GET /api/wled/presets
-  static const httpd_uri_t wledPresetsUri = {
-    .uri       = "/api/wled/presets",
+  // GET /api/wled/options
+  static const httpd_uri_t wledOptionsUri = {
+    .uri       = "/api/wled/options",
     .method    = HTTP_GET,
-    .handler   = handleWledPresets,
+    .handler   = handleWledOptions,
     .user_ctx  = nullptr
   };
-  httpd_register_uri_handler(httpServer, &wledPresetsUri);
+  httpd_register_uri_handler(httpServer, &wledOptionsUri);
 
   // GET /api/config
   static const httpd_uri_t configGetUri = {
@@ -1930,7 +1028,6 @@ void webSetup() {
     if (WiFi.status() == WL_CONNECTED) {
       ESP_LOGI("Web", "WiFi connected: %s", WiFi.localIP().toString().c_str());
       apMode = false;
-      webOnWifiConnected();
     } else {
       // Failed to connect — fall back to AP mode for configuration
       ESP_LOGW("Web", "WiFi connection failed, starting AP mode for setup");
@@ -1954,7 +1051,7 @@ void webSetup() {
   // Configure and start the ESP-IDF HTTP server
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_uri_handlers = 20;
-  config.stack_size = 8192;
+  config.stack_size = 10240;
   config.uri_match_fn = httpd_uri_match_wildcard;
   config.lru_purge_enable = true;
   // Increase recv timeout for large OTA uploads
@@ -2013,22 +1110,7 @@ void webLoop() {
       WiFi.softAPdisconnect(true);
     }
     ESP_LOGI("Web", "WiFi connected: %s", getStaIPString().c_str());
-    webOnWifiConnected();
   } else if (wasConnected && !nowConnected) {
     wasConnected = false;
   }
-}
-
-void webOnWifiConnected() {
-  // Start Matter stack once WiFi is up — Matter's EspDnssdInit() calls
-  // mdns_init() internally, creating the shared ESP-IDF mDNS service.
-  // (CONFIG_USE_MINIMAL_MDNS=n ensures CHIP uses the ESP-IDF mDNS stack
-  // instead of its own "minimal mDNS", so both Matter advertising and
-  // our WLED discovery share the same mDNS service.)
-  matterOnWifiConnected();
-
-  // Initialize mDNS for WLED discovery — since Matter already called
-  // mdns_init(), this is a no-op for init but ensures our internal
-  // ready flag is set and forces the STA PCB to be enabled for IPv4.
-  wledDiscoveryInit();
 }

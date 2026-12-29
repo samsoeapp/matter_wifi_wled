@@ -121,7 +121,7 @@ class TestBridgeConfig:
 
     def test_light_type_is_valid(self, bridge_config):
         for i, light in enumerate(bridge_config["lights"]):
-            assert light["type"] in ("RGB", "RGBW"), \
+            assert light["type"] in ("RGB", "RGBW", "RGBCCT"), \
                 f"Light {i} has invalid type '{light['type']}'"
 
     def test_light_port_is_valid(self, bridge_config):
@@ -171,7 +171,7 @@ class TestLightStates:
         for i, state in enumerate(states["lights"]):
             assert "on" in state, f"State {i} missing 'on'"
             assert "bri" in state, f"State {i} missing 'bri'"
-            assert "epId" in state, f"State {i} missing 'epId'"
+            assert "reachable" in state, f"State {i} missing 'reachable'"
             assert "r" in state, f"State {i} missing 'r'"
             assert "g" in state, f"State {i} missing 'g'"
             assert "b" in state, f"State {i} missing 'b'"
@@ -179,15 +179,15 @@ class TestLightStates:
             assert "x" in state, f"State {i} missing 'x' (CIE xy)"
             assert "y" in state, f"State {i} missing 'y' (CIE xy)"
 
-    def test_endpoint_ids_are_valid(self, bridge_url):
-        """Each light should have a Matter endpoint ID >= 2 (0=root, 1=aggregator)."""
-        states = requests.get(f"{bridge_url}/api/lights/state", timeout=REQUEST_TIMEOUT).json()
+    def test_endpoint_ids_are_valid(self, bridge_config):
+        """Everything shared should have a Matter endpoint ID >= 2 (0=root, 1=aggregator)."""
         ep_ids = []
-        for i, state in enumerate(states["lights"]):
-            ep_id = state["epId"]
-            assert isinstance(ep_id, int), f"State {i}: 'epId' should be int"
-            assert ep_id >= 2, f"State {i}: endpoint ID {ep_id} too low (0=root, 1=aggregator)"
-            ep_ids.append(ep_id)
+        for light in bridge_config["lights"]:
+            shared = light["segments"] + light["presets"]
+            if light["shareLamp"]:
+                shared.append(light)
+            ep_ids += [item["ep"] for item in shared]
+        assert all(ep_id >= 2 for ep_id in ep_ids), f"Endpoint ID too low: {ep_ids}"
         # All endpoint IDs should be unique
         assert len(ep_ids) == len(set(ep_ids)), f"Duplicate endpoint IDs found: {ep_ids}"
 
@@ -377,6 +377,7 @@ class TestConfigModification:
             assert readback["lights"][i]["type"] == original["lights"][i]["type"]
             assert readback["lights"][i]["wledHost"] == original["lights"][i]["wledHost"]
             assert readback["lights"][i]["wledPort"] == original["lights"][i]["wledPort"]
+        assert readback == original, "Shared parts, options and endpoint IDs should be stable"
 
     def test_post_invalid_json_returns_400(self, bridge_url):
         r = requests.post(
@@ -394,6 +395,19 @@ class TestConfigModification:
             timeout=REQUEST_TIMEOUT,
         )
         assert r.status_code == 400
+
+    def test_too_many_shared_lights_is_rejected(self, bridge_url):
+        original = requests.get(f"{bridge_url}/api/config", timeout=REQUEST_TIMEOUT).json()
+        segments = [{"id": i, "name": f"S{i}"} for i in range(original["maxSharedLights"] + 1)]
+        r = requests.post(
+            f"{bridge_url}/api/config",
+            json={"lights": [{"wledHost": "192.0.2.1", "segments": segments}]},
+            timeout=REQUEST_TIMEOUT,
+        )
+        assert r.status_code == 400
+        assert r.json()["error"]
+        readback = requests.get(f"{bridge_url}/api/config", timeout=REQUEST_TIMEOUT).json()
+        assert readback == original
 
     def test_config_preserves_mac(self, bridge_url):
         """POSTing config with a MAC should preserve it on readback."""

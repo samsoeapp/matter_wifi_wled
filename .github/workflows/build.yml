@@ -6,6 +6,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:  # build any branch by hand from the Actions tab
 
 permissions:
   contents: write

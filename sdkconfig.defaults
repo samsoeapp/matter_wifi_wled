@@ -29,5 +29,8 @@ CONFIG_MBEDTLS_HKDF_C=y
 # Flash size is set per-board in platformio.ini
 # (8MB for default targets, 16MB for N16R8 variant)
 
-# Root + aggregator + 16 lights + 8 presets (default is 16 in total)
+# Root + aggregator + 16 lamps and segments + 8 presets (default is 16 in total)
 CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT=28
+
+# Web server (10) + live updates from 8 WLED devices + requests to them, OTA
+CONFIG_LWIP_MAX_SOCKETS=24

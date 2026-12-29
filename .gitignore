@@ -4,6 +4,9 @@
 # Generated idf_component.yml in src/
 src/idf_component.yml
 
+# Web page packed by generate_web_assets.py
+include/web_assets.h
+
 # ESP-IDF Component Manager downloaded components
 managed_components/
 dependencies.lock
@@ -22,3 +25,6 @@ sdkconfig.*
 # Python
 __pycache__/
 *.pyc
+
+# macOS
+.DS_Store

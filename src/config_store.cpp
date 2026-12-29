@@ -4,263 +4,205 @@
 
 #include "config_store.h"
 
+#include <nvs.h>
+
 ConfigStore configStore;
 
-void ConfigStore::begin() {
-  load();
-}
+static const char* CONFIG_NS = "mtwled";
 
-int ConfigStore::addLight(const char* name, LightType type, const char* wledHost, uint16_t wledPort) {
-  if (lightCount >= MAX_LIGHTS) return -1;
+// Written by firmware up to 0.1.0: MAC address without colons -> endpoint ID
+static const char* LEGACY_ENDPOINT_NS = "mtwled_epmap";
 
-  uint8_t idx = lightCount;
-  LightConfig& cfg = lights[idx];
-  cfg.active = true;
-  strlcpy(cfg.name, name, sizeof(cfg.name));
-  cfg.type = type;
-  strlcpy(cfg.wledHost, wledHost, sizeof(cfg.wledHost));
-  cfg.wledPort = wledPort;
+// Bits of the stored options of a light
+static const uint8_t OPTION_SHARE_LAMP   = 1 << 0;
+static const uint8_t OPTION_KEEP_EFFECT  = 1 << 1;
+static const uint8_t OPTION_INSTANT_ON   = 1 << 2;
+static const uint8_t OPTION_LIVE_UPDATES = 1 << 3;
+static const uint8_t OPTION_KEEP_PRESET  = 1 << 4;
 
-  lightCount++;
-  return idx;
-}
-
-bool ConfigStore::removeLight(uint8_t index) {
-  if (index >= lightCount) return false;
-
-  // Shift remaining lights down
-  for (uint8_t i = index; i < lightCount - 1; i++) {
-    lights[i] = lights[i + 1];
+struct LightKey {
+  char text[16];
+  LightKey(uint8_t index, const char* field) {
+    snprintf(text, sizeof(text), "l%u_%s", index, field);
   }
-  // Clear last slot
-  memset(&lights[lightCount - 1], 0, sizeof(LightConfig));
-  lightCount--;
-  return true;
+};
+
+static uint8_t packOptions(const LightConfig& light) {
+  return (light.shareLamp   ? OPTION_SHARE_LAMP   : 0) |
+         (light.keepEffect  ? OPTION_KEEP_EFFECT  : 0) |
+         (light.instantOn   ? OPTION_INSTANT_ON   : 0) |
+         (light.liveUpdates ? OPTION_LIVE_UPDATES : 0) |
+         (light.keepPreset  ? OPTION_KEEP_PRESET  : 0);
 }
 
-bool ConfigStore::updateLight(uint8_t index, const LightConfig& cfg) {
-  if (index >= lightCount) return false;
-  lights[index] = cfg;
-  return true;
+static void unpackOptions(uint8_t options, LightConfig& light) {
+  light.shareLamp   = options & OPTION_SHARE_LAMP;
+  light.keepEffect  = options & OPTION_KEEP_EFFECT;
+  light.instantOn   = options & OPTION_INSTANT_ON;
+  light.liveUpdates = options & OPTION_LIVE_UPDATES;
+  light.keepPreset  = options & OPTION_KEEP_PRESET;
 }
 
-void ConfigStore::save() {
-  prefs.begin("mtwled", false);
-
-  prefs.putUChar("lightCount", lightCount);
-
-  for (uint8_t i = 0; i < lightCount; i++) {
-    char key[16];
-
-    snprintf(key, sizeof(key), "l%d_name", i);
-    prefs.putString(key, lights[i].name);
-
-    snprintf(key, sizeof(key), "l%d_type", i);
-    prefs.putUChar(key, static_cast<uint8_t>(lights[i].type));
-
-    snprintf(key, sizeof(key), "l%d_host", i);
-    prefs.putString(key, lights[i].wledHost);
-
-    snprintf(key, sizeof(key), "l%d_port", i);
-    prefs.putUShort(key, lights[i].wledPort);
-
-    snprintf(key, sizeof(key), "l%d_mac", i);
-    prefs.putString(key, lights[i].mac);
+static uint16_t legacyEndpointOf(const char* mac) {
+  char key[13] = {};
+  uint8_t length = 0;
+  for (const char* c = mac; *c != '\0' && length < 12; c++) {
+    if (*c != ':') key[length++] = *c;
   }
+  if (length == 0) return 0;
 
-  savePresets();
-  prefs.end();
-  ESP_LOGI("Config", "Saved %d lights to NVS", lightCount);
+  nvs_handle_t handle;
+  if (nvs_open(LEGACY_ENDPOINT_NS, NVS_READONLY, &handle) != ESP_OK) return 0;
+  uint16_t endpoint = 0;
+  nvs_get_u16(handle, key, &endpoint);
+  nvs_close(handle);
+  return endpoint;
 }
 
-void ConfigStore::load() {
-  // Open in read-write mode to ensure namespace is created on first boot
-  if (!prefs.begin("mtwled", false)) {
-    ESP_LOGW("Config", "NVS namespace init failed, starting with empty config");
-    lightCount = 0;
-    return;
-  }
+// ── Lights ───────────────────────────────────────────────────────────────────
 
-  lightCount = prefs.getUChar("lightCount", 0);
-  if (lightCount > MAX_LIGHTS) lightCount = MAX_LIGHTS;
-
-  for (uint8_t i = 0; i < lightCount; i++) {
-    char key[16];
-
-    snprintf(key, sizeof(key), "l%d_name", i);
-    String name = prefs.getString(key, "Light");
-    strlcpy(lights[i].name, name.c_str(), sizeof(lights[i].name));
-
-    snprintf(key, sizeof(key), "l%d_type", i);
-    lights[i].type = static_cast<LightType>(prefs.getUChar(key, LIGHT_TYPE_RGB));
-
-    snprintf(key, sizeof(key), "l%d_host", i);
-    String host = prefs.getString(key, "");
-    strlcpy(lights[i].wledHost, host.c_str(), sizeof(lights[i].wledHost));
-
-    snprintf(key, sizeof(key), "l%d_port", i);
-    lights[i].wledPort = prefs.getUShort(key, 80);
-
-    snprintf(key, sizeof(key), "l%d_mac", i);
-    String mac = prefs.getString(key, "");
-    strlcpy(lights[i].mac, mac.c_str(), sizeof(lights[i].mac));
-
-    lights[i].active = true;
-  }
-
-  loadPresets();
-  prefs.end();
-  ESP_LOGI("Config", "Loaded %d lights from NVS", lightCount);
+static void saveLight(Preferences& prefs, uint8_t i, const LightConfig& light) {
+  prefs.putString(LightKey(i, "name").text, light.name);
+  prefs.putUChar(LightKey(i, "type").text, static_cast<uint8_t>(light.type));
+  prefs.putString(LightKey(i, "host").text, light.wledHost);
+  prefs.putUShort(LightKey(i, "port").text, light.wledPort);
+  prefs.putString(LightKey(i, "mac").text, light.mac);
+  prefs.putUShort(LightKey(i, "ep").text, light.endpointId);
+  prefs.putUChar(LightKey(i, "opts").text, packOptions(light));
 }
 
-// Both are called with prefs open
-void ConfigStore::savePresets() {
+static void loadLight(Preferences& prefs, uint8_t i, LightConfig& light) {
+  strlcpy(light.name, prefs.getString(LightKey(i, "name").text, "Light").c_str(),
+          sizeof(light.name));
+  light.type = static_cast<LightType>(prefs.getUChar(LightKey(i, "type").text, LIGHT_TYPE_RGB));
+  strlcpy(light.wledHost, prefs.getString(LightKey(i, "host").text, "").c_str(),
+          sizeof(light.wledHost));
+  light.wledPort = prefs.getUShort(LightKey(i, "port").text, 80);
+  strlcpy(light.mac, prefs.getString(LightKey(i, "mac").text, "").c_str(), sizeof(light.mac));
+  light.endpointId = prefs.getUShort(LightKey(i, "ep").text, 0);
+  setDefaultOptions(light);
+  unpackOptions(prefs.getUChar(LightKey(i, "opts").text, packOptions(light)), light);
+}
+
+// ── Segments and presets ─────────────────────────────────────────────────────
+
+static void saveParts(Preferences& prefs, const BridgeConfig& config) {
   JsonDocument doc;
-  JsonArray arr = doc.to<JsonArray>();
-  for (uint8_t i = 0; i < presetCount; i++) {
-    JsonObject p = arr.add<JsonObject>();
-    p["l"] = presets[i].light;
-    p["id"] = presets[i].presetId;
-    p["ep"] = presets[i].endpointId;
-    p["n"] = presets[i].name;
+  JsonArray list = doc.to<JsonArray>();
+  for (uint8_t i = 0; i < config.partCount; i++) {
+    const SharedPart& part = config.parts[i];
+    JsonObject item = list.add<JsonObject>();
+    item["k"] = static_cast<uint8_t>(part.kind);
+    item["l"] = part.light;
+    item["id"] = part.wledId;
+    item["ep"] = part.endpointId;
+    item["n"] = part.name;
   }
   String json;
   serializeJson(doc, json);
-  prefs.putString("presets", json);
-  prefs.putUShort("presetNextEp", nextPresetEndpoint);
+  prefs.putString("parts", json);
 }
 
-void ConfigStore::loadPresets() {
-  presetCount = 0;
-  nextPresetEndpoint = prefs.getUShort("presetNextEp", PRESET_ENDPOINT_BASE);
-  if (nextPresetEndpoint < PRESET_ENDPOINT_BASE) nextPresetEndpoint = PRESET_ENDPOINT_BASE;
-
+static void loadParts(Preferences& prefs, BridgeConfig& config) {
   JsonDocument doc;
-  if (deserializeJson(doc, prefs.getString("presets", "[]"))) return;
-  for (JsonObjectConst p : doc.as<JsonArrayConst>()) {
-    if (presetCount >= MAX_PRESETS) break;
-    PresetConfig& cfg = presets[presetCount];
-    cfg.light = p["l"] | 0;
-    cfg.presetId = p["id"] | 0;
-    cfg.endpointId = p["ep"] | 0;
-    strlcpy(cfg.name, p["n"] | "Preset", sizeof(cfg.name));
-    if (cfg.light >= lightCount || cfg.presetId == 0) continue;
-    if (!validPresetEndpoint(cfg.endpointId)) continue;
-    presetCount++;
+  if (deserializeJson(doc, prefs.getString("parts", "[]"))) {
+    ESP_LOGE("Config", "Stored segments and presets are unreadable");
+    return;
+  }
+  for (JsonObjectConst item : doc.as<JsonArrayConst>()) {
+    if (config.partCount >= MAX_SHARED_PARTS) break;
+    SharedPart& part = config.parts[config.partCount];
+    part.kind = (item["k"] | 0) == PART_PRESET ? PART_PRESET : PART_SEGMENT;
+    part.light = item["l"] | 0;
+    part.wledId = item["id"] | 0;
+    part.endpointId = item["ep"] | 0;
+    strlcpy(part.name, item["n"] | "", sizeof(part.name));
+    if (part.light < config.lightCount && part.endpointId != 0) config.partCount++;
   }
 }
 
-// An ID that was handed out before and isn't used by an earlier preset
-bool ConfigStore::validPresetEndpoint(uint16_t id) const {
-  if (id < PRESET_ENDPOINT_BASE || id >= nextPresetEndpoint) return false;
-  for (uint8_t i = 0; i < presetCount; i++) {
-    if (presets[i].endpointId == id) return false;
-  }
-  return true;
+// ── ConfigStore ──────────────────────────────────────────────────────────────
+
+void ConfigStore::begin() {
+  mutex = xSemaphoreCreateMutex();
+  load();
 }
 
-void ConfigStore::toJson(JsonDocument& doc) const {
-  doc["maxPresets"] = MAX_PRESETS;
-
-  // Lights
-  JsonArray arr = doc["lights"].to<JsonArray>();
-  for (uint8_t i = 0; i < lightCount; i++) {
-    JsonObject light = arr.add<JsonObject>();
-    light["name"] = lights[i].name;
-    light["type"] = (lights[i].type == LIGHT_TYPE_RGBW) ? "RGBW" : "RGB";
-    light["wledHost"] = lights[i].wledHost;
-    light["wledPort"] = lights[i].wledPort;
-    light["mac"] = lights[i].mac;
-
-    JsonArray pArr = light["presets"].to<JsonArray>();
-    for (uint8_t k = 0; k < presetCount; k++) {
-      if (presets[k].light != i) continue;
-      JsonObject p = pArr.add<JsonObject>();
-      p["id"] = presets[k].presetId;
-      p["name"] = presets[k].name;
-      p["ep"] = presets[k].endpointId;
-    }
+void ConfigStore::load() {
+  config = {};
+  Preferences prefs;
+  // Open in read-write mode to ensure namespace is created on first boot
+  if (!prefs.begin(CONFIG_NS, false)) {
+    ESP_LOGW("Config", "NVS namespace init failed, starting with empty config");
+    config.nextEndpointId = FIRST_ENDPOINT_ID;
+    return;
   }
+
+  config.lightCount = min<uint8_t>(prefs.getUChar("lightCount", 0), MAX_LIGHTS);
+  for (uint8_t i = 0; i < config.lightCount; i++) loadLight(prefs, i, config.lights[i]);
+  loadParts(prefs, config);
+  config.nextEndpointId = prefs.getUShort("nextEp", 0);
+  prefs.end();
+
+  if (config.nextEndpointId == 0) {
+    uint16_t fromMac[MAX_LIGHTS] = {};
+    for (uint8_t i = 0; i < config.lightCount; i++) {
+      fromMac[i] = legacyEndpointOf(config.lights[i].mac);
+    }
+    adoptLegacyEndpoints(config, fromMac);
+    save();
+  }
+  ESP_LOGI("Config", "Loaded %u WLED devices, %u segments and presets", config.lightCount,
+           config.partCount);
 }
 
-bool ConfigStore::fromJson(const JsonDocument& doc) {
-  // ArduinoJson v7: check for lights array
-  JsonArrayConst arr = doc["lights"].as<JsonArrayConst>();
-  if (arr.isNull()) {
-    ESP_LOGE("Config", "fromJson: 'lights' key missing or not an array");
-    JsonObjectConst root = doc.as<JsonObjectConst>();
-    if (!root.isNull()) {
-      for (JsonPairConst kv : root) {
-        ESP_LOGE("Config", "  key: '%s'", kv.key().c_str());
-      }
-    } else {
-      ESP_LOGE("Config", "  doc is not an object either");
-    }
-    return false;
+void ConfigStore::save() {
+  Preferences prefs;
+  if (!prefs.begin(CONFIG_NS, false)) {
+    ESP_LOGE("Config", "Can't open NVS, configuration not saved");
+    return;
   }
+  for (uint8_t i = 0; i < config.lightCount; i++) saveLight(prefs, i, config.lights[i]);
+  prefs.putUChar("lightCount", config.lightCount);
+  saveParts(prefs, config);
+  prefs.putUShort("nextEp", config.nextEndpointId);
+  prefs.end();
+}
 
-  uint8_t count = 0;
-  presetCount = 0;
+void ConfigStore::copyTo(BridgeConfig& out) {
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  out = config;
+  xSemaphoreGive(mutex);
+}
 
-  for (JsonObjectConst light : arr) {
-    if (count >= MAX_LIGHTS) break;
+void ConfigStore::toJson(JsonDocument& doc) {
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  writeConfig(config, doc);
+  xSemaphoreGive(mutex);
+}
 
-    LightConfig& cfg = lights[count];
-    cfg.active = true;
-
-    const char* name = light["name"] | "Light";
-    strlcpy(cfg.name, name, sizeof(cfg.name));
-
-    const char* type = light["type"] | "RGB";
-    cfg.type = (strcmp(type, "RGBW") == 0) ? LIGHT_TYPE_RGBW : LIGHT_TYPE_RGB;
-
-    const char* host = light["wledHost"] | "";
-    strlcpy(cfg.wledHost, host, sizeof(cfg.wledHost));
-
-    cfg.wledPort = light["wledPort"] | 80;
-
-    const char* mac = light["mac"] | "";
-    strlcpy(cfg.mac, mac, sizeof(cfg.mac));
-
-    for (JsonObjectConst p : light["presets"].as<JsonArrayConst>()) {
-      if (presetCount >= MAX_PRESETS) break;
-      int id = p["id"] | 0;
-      if (id < 1 || id > 250) continue;
-
-      PresetConfig& pc = presets[presetCount];
-      pc.light = count;
-      pc.presetId = static_cast<uint8_t>(id);
-      strlcpy(pc.name, p["name"] | "Preset", sizeof(pc.name));
-
-      // Keep the endpoint of a known preset, hand out a fresh one otherwise
-      uint16_t ep = p["ep"] | 0;
-      pc.endpointId = validPresetEndpoint(ep) ? ep : nextPresetEndpoint++;
-      presetCount++;
-    }
-
-    count++;
+const char* ConfigStore::replaceFromJson(JsonVariantConst json) {
+  static BridgeConfig parsed;  // too large for the stack of the web server
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const char* error = parseConfig(json, config, parsed);
+  if (!error) {
+    config = parsed;
+    save();
+    revision = revision + 1;
   }
-
-  // Clear remaining slots
-  for (uint8_t i = count; i < lightCount; i++) {
-    memset(&lights[i], 0, sizeof(LightConfig));
-  }
-
-  lightCount = count;
-  ESP_LOGI("Config", "fromJson: parsed %d lights", count);
-  return true;
+  xSemaphoreGive(mutex);
+  return error;
 }
 
 void ConfigStore::factoryReset() {
-  prefs.begin("mtwled", false);
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  Preferences prefs;
+  prefs.begin(CONFIG_NS, false);
   prefs.clear();
   prefs.end();
-
-  lightCount = 0;
-  memset(lights, 0, sizeof(lights));
-  presetCount = 0;
-  memset(presets, 0, sizeof(presets));
-  nextPresetEndpoint = PRESET_ENDPOINT_BASE;
-
+  config = {};
+  config.nextEndpointId = FIRST_ENDPOINT_ID;
+  revision = revision + 1;
+  xSemaphoreGive(mutex);
   ESP_LOGI("Config", "Factory reset complete");
 }
