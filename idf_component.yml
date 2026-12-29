@@ -11,5 +11,6 @@ dependencies:
 
   ## Matter (Project CHIP) component — provides esp_matter.h and all CHIP SDK headers
   espressif/esp_matter:
-    version: ">=1.4.0,<1.4.2"
-    ## Later versions changed the data model API that src/matter_manager.cpp uses
+    ## The version Arduino's own Matter library is built against. The core compiles
+    ## that library too, so update this together with the platform in platformio.ini
+    version: "~1.5.1"

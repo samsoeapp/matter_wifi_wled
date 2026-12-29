@@ -66,34 +66,30 @@ static esp_err_t addColorLight(esp_matter::endpoint_t *endpoint) {
   config.level_control.current_level       = 254;
   config.color_control.color_mode          = MATTER_CM_HS;
   config.color_control.enhanced_color_mode = MATTER_CM_HS;
-  config.color_control.color_temperature.color_temp_physical_min_mireds = MIREK_COOLEST;
-  config.color_control.color_temperature.color_temp_physical_max_mireds = MIREK_WARMEST;
-  config.color_control.color_temperature.couple_color_temp_to_level_min_mireds = MIREK_COOLEST;
+  config.color_control_color_temperature.color_temp_physical_min_mireds = MIREK_COOLEST;
+  config.color_control_color_temperature.color_temp_physical_max_mireds = MIREK_WARMEST;
+  config.color_control_color_temperature.couple_color_temp_to_level_min_mireds = MIREK_COOLEST;
+  config.color_control_xy.current_x = WHITE_POINT_X;
+  config.color_control_xy.current_y = WHITE_POINT_Y;
 
   esp_err_t err = esp_matter::endpoint::extended_color_light::add(endpoint, &config);
   if (err != ESP_OK) return err;
 
-  // Offer both hue/saturation and CIE xy, so every controller finds a color
-  // model it supports
+  // Offer hue/saturation next to the standard CIE xy, so every controller finds
+  // a color model it supports
   esp_matter::cluster_t *color = esp_matter::cluster::get(endpoint, MATTER_CL_COLOR_CTRL);
   if (!color) return ESP_FAIL;
   color_feature::hue_saturation::config_t hueSaturation;
   hueSaturation.current_hue        = 0;
   hueSaturation.current_saturation = 0;
-  err = color_feature::hue_saturation::add(color, &hueSaturation);
-  if (err != ESP_OK) return err;
-
-  color_feature::xy::config_t xy;
-  xy.current_x = WHITE_POINT_X;
-  xy.current_y = WHITE_POINT_Y;
-  return color_feature::xy::add(color, &xy);
+  return color_feature::hue_saturation::add(color, &hueSaturation);
 }
 
 // A plug-in unit rather than a light: "turn on all lights" must not activate
 // every preset.
 static esp_err_t addPresetSwitch(esp_matter::endpoint_t *endpoint) {
-  esp_matter::endpoint::on_off_plugin_unit::config_t config;
-  return esp_matter::endpoint::on_off_plugin_unit::add(endpoint, &config);
+  esp_matter::endpoint::on_off_plug_in_unit::config_t config;
+  return esp_matter::endpoint::on_off_plug_in_unit::add(endpoint, &config);
 }
 
 static const char* productName(MatterSlotKind kind) {

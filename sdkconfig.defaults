@@ -34,3 +34,8 @@ CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT=28
 
 # Web server (10) + live updates from 8 WLED devices + requests to them, OTA
 CONFIG_LWIP_MAX_SOCKETS=24
+
+# Blinds and garage doors: not used here, and the Matter SDK's code for them
+# doesn't compile as C++20
+# CONFIG_SUPPORT_CLOSURE_CONTROL_CLUSTER is not set
+# CONFIG_SUPPORT_CLOSURE_DIMENSION_CLUSTER is not set

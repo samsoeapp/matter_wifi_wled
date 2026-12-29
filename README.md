@@ -47,7 +47,7 @@ Visit the [web installer](https://samsoeapp.github.io/matter_wifi_wled/) in Chro
 
 ### Build from Source
 
-**Prerequisites:** [PlatformIO](https://platformio.org/) (CLI or IDE)
+**Prerequisites:** [PlatformIO](https://platformio.org/) 6.2 or later (CLI or IDE)
 
 ```bash
 git clone https://github.com/samsoeapp/matter_wifi_wled.git

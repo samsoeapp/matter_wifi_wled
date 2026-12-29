@@ -227,7 +227,7 @@ void matterConfigure(const BridgeConfig& config) {
 
   // Hold the stack during all changes, so a controller never sees half of them
   // and concludes that a device was removed
-  esp_matter::lock::status_t lock = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+  esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
   for (uint8_t i = 0; i < MATTER_SLOTS; i++) {
     if (mSlots[i].kind == SLOT_FREE || findSlot(wanted, wantedCount, mSlots[i]) >= 0) continue;
     uint16_t endpointId = mSlots[i].endpointId;
@@ -240,7 +240,6 @@ void matterConfigure(const BridgeConfig& config) {
     if (existing >= 0) updateSlot(existing, wanted[i]);
     else addSlot(wanted[i], config);
   }
-  if (lock == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
 
   ESP_LOGI("Matter", "%u devices shared, %u bytes of memory free", wantedCount,
            static_cast<unsigned>(esp_get_free_heap_size()));
