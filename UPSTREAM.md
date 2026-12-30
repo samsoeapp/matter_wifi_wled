@@ -38,7 +38,7 @@ PR #4 pins the Matter SDK to 1.4.0 instead. Ask the maintainer which way they wa
 
 | # | Change | Why | Main files | Status |
 |---|--------|-----|------------|--------|
-| 3.1 | Use PSRAM on the ESP32-S3 | With 16 shared items only 7 showed up in Apple Home. The 8 MB on N16R8 boards was never used | `sdkconfig.defaults.esp32s3` | Built, needs a test with and without PSRAM |
+| 3.1 | Use PSRAM on the ESP32-S3 | With 16 shared items only 7 showed up in Apple Home. The 8 MB on N16R8 boards was never used | `sdkconfig.defaults.esp32s3` | Tested with PSRAM: all 16 items shared, 8.4 MB free. Not tested without |
 | 3.2 | Smaller log and WiFi code outside the internal memory | Leaves more for boards without PSRAM | `log_ring.h`, `sdkconfig.defaults` | Built |
 | 3.3 | Say on the page when devices were left out | They were missing without any message | `matter_manager.cpp`, `web_state.cpp` | Built |
 
@@ -76,7 +76,11 @@ Check with Google Home whether 4.3 also solves upstream issue #2 (off becomes 1%
 
 6.2 changes the API: scripts that call `/api/logs`, `/api/ota`, `/api/wifi` or the resets need an `X-Pin` header. The password on the hotspot is new for existing users too.
 
-### 7. Tests and documentation
+### 7. Installer page
+
+Download buttons for the firmware files, with the version, for updating through the bridge's own page. Only changes `docs/install/index.html`. Checked in a browser.
+
+### 8. Tests and documentation
 
 C++ tests that run on a computer (`tests/native/`) and the changed integration tests. `README.md`, `AGENTS.md`, `research.md` and the installer page describe the new behavior too. Send each test and text with the step it belongs to. `AGENTS.md` had the wrong variable name for the tests (`BRIDGE_IP`, it is `BRIDGE_HOST`), which could go along with step 1.
 

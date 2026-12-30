@@ -46,7 +46,7 @@ To share many segments and presets, use an ESP32-S3 with 8 MB of octal PSRAM, li
 
 ### Browser Install (Easiest)
 
-Visit the [web installer](https://samsoeapp.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB.
+Visit the [web installer](https://samsoeapp.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB. It also has the firmware files for updating a running bridge over WiFi, in the settings of its own page.
 
 ### Build from Source
 

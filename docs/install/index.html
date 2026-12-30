@@ -90,6 +90,21 @@
       color: var(--muted);
       text-align: center;
     }
+    .downloads {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.75rem;
+    }
+    .downloads a {
+      padding: 0.6rem 1.25rem;
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      color: var(--accent);
+      font-weight: 500;
+      text-decoration: none;
+    }
+    .downloads a:hover { text-decoration: underline; }
     .features {
       list-style: none;
       display: grid;
@@ -170,6 +185,24 @@
     </div>
 
     <div class="card">
+      <div class="install-box">
+        <h2>Update over WiFi</h2>
+        <p class="note">
+          Is the bridge already running? Download the file for your chip and
+          upload it in the settings of the bridge's own page. No USB cable needed.
+        </p>
+        <div class="downloads">
+          <a href="esp32s3/firmware.bin" download="matter-wled-esp32s3.bin">Download for ESP32-S3</a>
+          <a href="esp32/firmware.bin" download="matter-wled-esp32.bin">Download for ESP32</a>
+        </div>
+        <p class="note">
+          <span id="version"></span>
+          The bridge shows its chip in the settings.
+        </p>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>What you get</h2>
       <ul class="features">
         <li>Matter-compatible smart home endpoints &mdash; works with Apple Home, Google Home, and Alexa</li>
@@ -202,6 +235,12 @@
     if (!("serial" in navigator)) {
       document.getElementById("browser-warning").style.display = "block";
     }
+    fetch("manifest.json")
+      .then((response) => response.json())
+      .then((manifest) => {
+        document.getElementById("version").textContent = `Version ${manifest.version}.`;
+      })
+      .catch(() => {});  // the downloads work without it
   </script>
 </body>
 </html>

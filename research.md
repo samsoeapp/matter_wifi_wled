@@ -607,7 +607,7 @@ many are missing.
 
 `sdkconfig.defaults.esp32s3` therefore turns on octal PSRAM and lets `malloc()` use it for
 anything over 16 bytes. With `CONFIG_SPIRAM_IGNORE_NOTFOUND` a board without it should still
-start. Neither case has been tested on hardware yet.
+start, but that has not been tested. With PSRAM, the same 16 devices leave 8.4 MB free.
 
 ### Size per target
 
