@@ -22,8 +22,9 @@ function plural(count, one, many) {
 
 function describeHomes(s) {
   if (!s.matterRunning) return 'Waiting for Matter';
-  if (!s.homes.length) return 'Not paired yet';
-  return s.homes.map(home => home.app + (home.connected ? '' : ' (not connected)')).join(', ');
+  const apps = s.homes.filter(home => home.staysConnected);
+  if (!apps.length) return 'Not paired yet';
+  return apps.map(home => home.app + (home.connected ? '' : ' (not connected)')).join(', ');
 }
 
 function setStatus(id, text, isGood) {

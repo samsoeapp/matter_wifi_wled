@@ -35,6 +35,10 @@ const char* homeAppName(uint16_t vendorId) {
   }
 }
 
+bool homeAppStaysConnected(uint16_t vendorId) {
+  return vendorId != APPLE_KEYCHAIN;
+}
+
 static MatterHomes readHomes() {
   MatterHomes result = {};
   chip::Server& server = chip::Server::GetInstance();

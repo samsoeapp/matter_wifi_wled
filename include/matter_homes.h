@@ -33,3 +33,6 @@ void matterOpenPairing();
 
 // "Apple Home" and the like
 const char* homeAppName(uint16_t vendorId);
+
+// False for a pairing that only stores the bridge, like the one of Apple Keychain
+bool homeAppStaysConnected(uint16_t vendorId);

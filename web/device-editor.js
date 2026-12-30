@@ -16,7 +16,8 @@ const BEHAVIOURS = [
 const DEFAULTS = { shareLamp: true, keepEffect: false, instantOn: true, keepPreset: true, liveUpdates: true };
 
 // What the dialog is editing. index is -1 for a new device. Segments and
-// presets are rows: { id, wledName, detail, on, name, ep }.
+// presets are rows: { id, wledName, detail, on, name, sharedName, ep }. sharedName
+// is the name it already has in the smart home app, empty if it isn't there yet.
 let editor = null;
 
 function newDevice() {
@@ -98,14 +99,15 @@ async function chooseDevice(host, port) {
 // ---- Reading segments and presets from WLED ----
 
 function savedRows(parts) {
-  return parts.map(p => ({ id: p.id, wledName: p.name, detail: '', on: true, name: p.name, ep: p.ep }));
+  return parts.map(p => ({ id: p.id, wledName: p.name, detail: '', on: true, name: p.name, sharedName: p.name, ep: p.ep }));
 }
 
 // Rows for what WLED has, plus what was chosen before but is gone now
 function mergeRows(rows, found) {
   const merged = found.map(f => {
     const row = rows.find(r => r.id === f.id);
-    return { ...f, on: row ? row.on : false, name: row ? row.name : f.wledName.slice(0, NAME_LENGTH), ep: row ? row.ep : 0 };
+    return { ...f, on: row ? row.on : false, name: row ? row.name : f.wledName.slice(0, NAME_LENGTH),
+      sharedName: row ? row.sharedName : '', ep: row ? row.ep : 0 };
   });
   const gone = rows.filter(r => r.on && !found.some(f => f.id === r.id));
   return merged.concat(gone.map(r => ({ ...r, detail: 'No longer in WLED' })));
@@ -154,15 +156,20 @@ function renderToggle(title, detail, on, onChange) {
       ...(detail ? [el('span', { className: 'detail' }, detail)] : [])), box);
 }
 
-function renderNameField(value, onInput) {
+// Apple Home only reads a name when a device is new, so a rename has to be done there too
+function renderNameField(value, sharedName, onInput) {
+  const note = el('p', { className: 'hint' }, 'Already in Apple Home? Change the name there too.');
+  const showNote = name => { note.hidden = !sharedName || name.trim() === sharedName; };
   const input = el('input', {
     type: 'text', value, maxLength: NAME_LENGTH, 'aria-label': 'Name in your smart home app',
-    placeholder: 'Name in your smart home app', oninput: () => onInput(input.value) });
-  return input;
+    placeholder: 'Name in your smart home app',
+    oninput: () => { onInput(input.value); showNote(input.value); } });
+  showNote(value);
+  return el('div', {}, input, note);
 }
 
 function renderRow(row) {
-  const name = renderNameField(row.name, value => { row.name = value; });
+  const name = renderNameField(row.name, row.sharedName, value => { row.name = value; });
   name.hidden = !row.on;
   return el('li', {}, renderToggle(row.wledName, row.detail, row.on, on => {
     row.on = on;
@@ -177,8 +184,9 @@ function renderRows(listId, rows, emptyText) {
 }
 
 function renderShared() {
-  const { light, segments, presets } = editor;
-  const name = renderNameField(light.name, value => { light.name = value; editor.nameTouched = true; });
+  const { index, light, segments, presets } = editor;
+  const saved = config.lights[index];
+  const name = renderNameField(light.name, saved && saved.shareLamp ? saved.name : '', value => { light.name = value; editor.nameTouched = true; });
   byId('lampChoice').replaceChildren(
     renderToggle('Whole lamp', 'One light that controls every segment together', light.shareLamp, on => {
       light.shareLamp = on;

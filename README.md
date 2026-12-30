@@ -161,7 +161,7 @@ Click **Set up** next to a WLED device in the web UI. Changes take effect right 
 
 **Presets** appear as on/off switches. A switch is on while that preset or playlist is active in WLED. Switching it off turns the lamp off.
 
-Every item can have its own name. With nothing turned on, a device stays hidden from your smart home app but remains in the web UI.
+Every item can have its own name. Apple Home only reads it when an item is new, so if you rename something later, change the name there too. With nothing turned on, a device stays hidden from your smart home app but remains in the web UI.
 
 | Behavior | Default | What it does |
 |----------|---------|--------------|

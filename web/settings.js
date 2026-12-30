@@ -118,7 +118,15 @@ function pairingCodes(codes) {
   return [pairingQr(codes.qrPayload), el('p', { className: 'code' }, codes.pairingCode)];
 }
 
+// An iPhone also stores the bridge in Apple Keychain, which never stays connected
+function describeStoredPairing(home) {
+  return el('li', { className: 'home stored' },
+    el('span', {}, home.app + ' (used by your iPhone)'),
+    el('span', { className: 'detail' }, 'No connection needed'));
+}
+
 function describeHome(home) {
+  if (!home.staysConnected) return describeStoredPairing(home);
   return el('li', { className: 'home' },
     el('span', { className: home.connected ? 'dot on' : 'dot' }),
     el('span', {}, home.app + (home.label ? ' (' + home.label + ')' : '')),

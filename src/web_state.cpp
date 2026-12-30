@@ -48,6 +48,7 @@ static void addHomes(JsonArray json, const MatterHomes& homes) {
     home["app"] = homeAppName(homes.homes[i].vendorId);
     home["label"] = homes.homes[i].label;
     home["connected"] = homes.homes[i].connected;
+    home["staysConnected"] = homeAppStaysConnected(homes.homes[i].vendorId);
   }
 }
 

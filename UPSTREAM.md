@@ -68,7 +68,8 @@ Check with Google Home whether 4.3 also solves upstream issue #2 (off becomes 1%
 |---|--------|-----|------------|--------|
 | 6.1 | Split `web_ui.cpp` by job | It was over 1000 lines | `web_*.cpp`, `wifi_manager`, `firmware_upload` | Built |
 | 6.2 | Menu with Restart and Settings, settings behind a PIN (0000 by default) | Anyone on the network could erase the bridge | `web_routes`, `pin_guard`, `bridge_settings`, `web/settings.js` | Tested in a browser |
-| 6.3 | Show which smart home apps are paired, and pair another one | | `matter_homes` | Built |
+| 6.3 | Show which smart home apps are paired, and pair another one | | `matter_homes` | Shows Apple Home and Apple Keychain on a real bridge |
+| 6.8 | Say that a rename has to be done in Apple Home too | It keeps the name it read first | `web/device-editor.js` | Tested in a browser |
 | 6.4 | Draw the QR code on the page itself | The pairing code went to an online QR service | `web/pairing-qr.js` | Scanned from the screen |
 | 6.5 | Change WiFi, a password on the hotspot, and retry after an outage | After a power cut the bridge could stay in hotspot mode | `wifi_manager` | Built |
 | 6.6 | Processor, memory, storage and signal | | `system_metrics` | Built |
