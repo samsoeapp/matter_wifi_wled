@@ -1,9 +1,7 @@
 // Overview: status, the list of WLED devices, and live updates from the bridge
 
 let config = { lights: [], maxLights: 16, maxSharedLights: 16, maxPresets: 8 };
-let isApMode = false;
-
-const byId = id => document.getElementById(id);
+let bridgeStatus = {};
 
 // Build an element. Text always goes in as text, never as HTML.
 function el(tag, props = {}, ...children) {
@@ -20,38 +18,50 @@ function plural(count, one, many) {
   return count + ' ' + (count === 1 ? one : many);
 }
 
-let toastTimer = null;
-function showToast(text) {
-  const toast = byId('toast');
-  toast.textContent = text;
-  toast.classList.add('active');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toast.classList.remove('active'), 5000);
-}
-
 // ---- Status ----
 
+function describeHomes(s) {
+  if (!s.matterRunning) return 'Waiting for Matter';
+  if (!s.homes.length) return 'Not paired yet';
+  return s.homes.map(home => home.app + (home.connected ? '' : ' (not connected)')).join(', ');
+}
+
+function setStatus(id, text, isGood) {
+  byId(id).textContent = text;
+  byId(id).className = isGood ? 'good' : 'bad';
+}
+
 function applyStatus(s) {
-  byId('wifiStatus').textContent = s.wifi || 'Unknown';
-  byId('matterStatus').textContent = s.matter || 'Unknown';
-  isApMode = s.apMode || false;
-  byId('wifiSetup').hidden = !isApMode;
+  bridgeStatus = s;
+  const online = !s.apMode && s.wifi !== 'Not connected';
+  setStatus('wifiStatus', s.apMode ? 'Hotspot for setup' : s.wifi, online);
+  setStatus('matterStatus', s.matterRunning ? 'Running' : s.lightCount ? 'Starting or nothing shared' : 'Starts with your first device', s.matterRunning);
+  setStatus('homeStatus', describeHomes(s), s.homes.some(home => home.connected));
+
+  byId('wifiSetup').hidden = !s.apMode;
+  byId('notShared').hidden = !s.notShared;
+  byId('notShared').textContent = 'The bridge is short on memory, so ' +
+    plural(s.notShared, 'item is', 'items are') + ' missing in your smart home app. Share fewer segments or presets.';
+  showFirstPairing(s);
+  if (settingsOpen()) showPairing();
+}
+
+// Only until the first app is paired. After that it is in the settings.
+function showFirstPairing(s) {
   byId('pairingCard').hidden = !s.pairingCode;
   if (!s.pairingCode) return;
-  byId('pairingCode').textContent = s.pairingCode;
-  if (s.qrPayload) {
-    const link = byId('qrLink');
-    link.href = 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(s.qrPayload);
-    link.textContent = s.qrPayload;
+  byId('pairingOpen').hidden = !s.pairingOpen;
+  byId('pairingClosed').hidden = s.pairingOpen;
+  if (s.pairingOpen && !byId('firstCodes').childElementCount) {
+    byId('firstCodes').replaceChildren(...pairingCodes(s));
   }
 }
 
 async function loadStatus() {
   try {
-    const r = await fetch('/api/status');
-    applyStatus(await r.json());
+    applyStatus(await getJson('/api/status'));
   } catch(e) {
-    byId('wifiStatus').textContent = 'No connection to the bridge';
+    setStatus('wifiStatus', 'No connection to the bridge', false);
   }
 }
 
@@ -59,8 +69,7 @@ async function loadStatus() {
 
 async function loadConfig() {
   try {
-    const r = await fetch('/api/config');
-    config = await r.json();
+    config = await getJson('/api/config');
     renderLights();
   } catch(e) {
     byId('lightList').replaceChildren(
@@ -70,15 +79,7 @@ async function loadConfig() {
 
 // Store a new list of devices. Throws with a message for the user.
 async function saveLights(lights) {
-  const r = await fetch('/api/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lights })
-  });
-  if (!r.ok) {
-    const problem = await r.json().catch(() => ({}));
-    throw new Error(problem.error || 'The bridge did not accept the settings');
-  }
+  await post('/api/config', { lights });
   await loadConfig();
 }
 
@@ -109,12 +110,21 @@ function renderLight(light, index) {
 
 function renderLights() {
   const count = config.lights.length;
-  byId('lightCountStatus').textContent = count;
   byId('addButton').disabled = count >= config.maxLights;
   byId('lightList').replaceChildren(...(count
     ? config.lights.map(renderLight)
     : [el('li', { className: 'empty' }, 'No WLED devices yet. Add one to use it in your smart home app.')]));
   applyLightStates(lastStates);
+}
+
+// A dimmed lamp stays recognizable: at its real brightness it would look off
+const DARKEST_SWATCH = 110;
+
+function swatchColor(l) {
+  const channels = [l.r, l.g, l.b].map(value => value + (l.w || 0));
+  const brightest = Math.max(...channels, 1);
+  const scale = Math.min(255, Math.max(brightest, DARKEST_SWATCH)) / brightest;
+  return 'rgb(' + channels.map(value => Math.round(value * scale)).join() + ')';
 }
 
 let lastStates = { lights: [] };
@@ -124,16 +134,14 @@ function applyLightStates(data) {
   (data.lights || []).forEach((l, i) => {
     const swatch = byId('swatch-' + i);
     if (!swatch) return;
-    const channel = value => Math.min(255, value + (l.w || 0));
-    swatch.style.background = l.on ? 'rgb(' + [l.r, l.g, l.b].map(channel).join() + ')' : '';
+    swatch.style.background = l.on ? swatchColor(l) : '';
     byId('badge-' + i).hidden = l.reachable !== false;
   });
 }
 
 async function loadLightStates() {
   try {
-    const r = await fetch('/api/lights/state');
-    applyLightStates(await r.json());
+    applyLightStates(await getJson('/api/lights/state'));
   } catch(e) { /* the next poll tries again */ }
 }
 
@@ -162,4 +170,5 @@ function startEvents() {
 Promise.all([loadStatus(), loadConfig()]).then(() => {
   checkUsageReport();
   startEvents();
+  showPage();
 });

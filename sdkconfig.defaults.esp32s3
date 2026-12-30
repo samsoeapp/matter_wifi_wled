@@ -1,0 +1,16 @@
+# Extra settings for the ESP32-S3, on top of sdkconfig.defaults
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Use the 8 MB of extra memory (PSRAM) on boards like the N16R8 and N8R8. Every
+# shared light takes several KB, which is more than the chip itself can hold for
+# a full configuration. Boards without it start normally and do without.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# The Matter SDK describes a light in hundreds of small pieces. Put those in the
+# extra memory too, and fall back to the chip's own memory without it.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16
+CONFIG_ESP_MATTER_MEM_ALLOC_MODE_DEFAULT=y

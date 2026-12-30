@@ -6,6 +6,7 @@
 #include "color_convert.h"
 #include "light_inbox.h"
 #include "matter_endpoints.h"
+#include "matter_homes.h"
 #include "matter_ids.h"
 #include "matter_pairing.h"
 
@@ -32,6 +33,7 @@ static const uint32_t MIN_FREE_HEAP = 40 * 1024;
 // ── Module state ─────────────────────────────────────────────────────────────
 static bool mNodeReady = false;
 static bool mStarted = false;
+static volatile uint8_t mNotShared = 0;
 static uint32_t mStartedAtMs = 0;
 static volatile bool mAcceptCommands = false;
 static volatile bool mFactoryResetPending = false;
@@ -206,16 +208,18 @@ static void updateSlot(uint8_t index, const MatterSlot& wanted) {
                   esp_matter_char_str(label, strlen(label)));
 }
 
-static void addSlot(const MatterSlot& wanted, const BridgeConfig& config) {
+static bool addSlot(const MatterSlot& wanted, const BridgeConfig& config) {
   for (uint8_t i = 0; i < MATTER_SLOTS; i++) {
     if (mSlots[i].kind != SLOT_FREE) continue;
     if (esp_get_free_heap_size() < MIN_FREE_HEAP) {
       ESP_LOGE("Matter", "Not enough memory left to share '%s'", wanted.name);
-    } else if (createSlotEndpoint(wanted, config.lights[wanted.light])) {
-      setSlot(i, wanted, true);
+      return false;
     }
-    return;
+    if (!createSlotEndpoint(wanted, config.lights[wanted.light])) return false;
+    setSlot(i, wanted, true);
+    return true;
   }
+  return false;
 }
 
 void matterConfigure(const BridgeConfig& config) {
@@ -235,13 +239,16 @@ void matterConfigure(const BridgeConfig& config) {
     setSlot(i, MatterSlot{}, true);
     removeSlotEndpoint(endpointId);
   }
+  uint8_t notShared = 0;
   for (uint8_t i = 0; i < wantedCount; i++) {
     int existing = findSlot(mSlots, MATTER_SLOTS, wanted[i]);
     if (existing >= 0) updateSlot(existing, wanted[i]);
-    else addSlot(wanted[i], config);
+    else if (!addSlot(wanted[i], config)) notShared++;
   }
+  mNotShared = notShared;
 
-  ESP_LOGI("Matter", "%u devices shared, %u bytes of memory free", wantedCount,
+  ESP_LOGI("Matter", "%u of %u devices shared, %u bytes of memory free",
+           wantedCount - notShared, wantedCount,
            static_cast<unsigned>(esp_get_free_heap_size()));
 }
 
@@ -279,10 +286,15 @@ void matterLoop() {
   if (mStarted && !mAcceptCommands && millis() - mStartedAtMs >= STARTUP_IGNORE_MS) {
     mAcceptCommands = true;
   }
+  if (mStarted) matterHomesUpdate();
 }
 
 bool matterIsStarted() {
   return mStarted;
+}
+
+uint8_t matterNotSharedCount() {
+  return mNotShared;
 }
 
 // ── Commands from the smart home app ─────────────────────────────────────────

@@ -28,6 +28,8 @@
 #include "matter_manager.h"
 #include "wled_discovery.h"
 #include "log_buffer.h"
+#include "bridge_settings.h"
+#include "wifi_manager.h"
 
 // How often to check for commands to send and devices to read
 static const unsigned long WLED_UPDATE_INTERVAL_MS = 20;
@@ -41,10 +43,11 @@ static uint32_t activeRevision = 0;
 void setup() {
   Serial.begin(115200);
   logBufferInit();
+  bridgeSettingsSetup();
   delay(1000);
 
   ESP_LOGI("Main", "=== Matter WiFi WLED Bridge ===");
-  ESP_LOGI("Main", "Firmware v0.1.0");
+  ESP_LOGI("Main", "Firmware v%s", FIRMWARE_VERSION);
 
   // 1. Load configuration from NVS
   configStore.begin();
@@ -55,6 +58,7 @@ void setup() {
   matterSetup(activeConfig);
 
   // 3. Start WiFi + Web UI. Matter itself starts from the loop, once WiFi is up.
+  wifiSetup();
   webSetup();
 
   // 3b. Setup ArduinoOTA for network-based firmware upload from PlatformIO
@@ -88,7 +92,7 @@ static void applyConfiguration() {
 }
 
 void loop() {
-  // Process web server tasks (DNS for captive portal, WiFi reconnect check)
+  wifiLoop();
   webLoop();
 
   // Handle OTA updates
@@ -103,4 +107,7 @@ void loop() {
     lastWledUpdate = now;
     wledOutput.update();
   }
+
+  // Without a pause this loop keeps its processor core fully busy
+  delay(1);
 }

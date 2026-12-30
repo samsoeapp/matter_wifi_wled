@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULES = ["bridge_config", "color_convert", "light_inbox", "websocket_frames", "wled_protocol"]
+MODULES = ["bridge_config", "color_convert", "light_inbox", "log_ring",
+           "matter_pairing", "pin_guard", "websocket_frames", "wled_protocol"]
 
 
 def test_native_modules(tmp_path):

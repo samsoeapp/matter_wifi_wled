@@ -1,105 +1,109 @@
-// WiFi setup, resets, firmware update, logs and usage reporting
+// Restart, resets, firmware update, logs and usage reporting
 
-async function saveWifi() {
-  const ssid = document.getElementById('wifiSSID').value;
-  const pass = document.getElementById('wifiPass').value;
-  if (!ssid) { alert('Please enter SSID'); return; }
+// ---- Restart and reset ----
 
-  try {
-    await fetch('/api/wifi', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ssid, password: pass })
-    });
-    alert('WiFi credentials saved. The device will now restart and connect to your network.');
-  } catch(e) {
-    alert('Failed to save WiFi settings');
-  }
+function restartBridge(path, question, message) {
+  return attempt(async () => {
+    if (!confirm(question)) return;
+    await post(path);
+    showToast(message);
+  });
 }
 
-async function factoryReset() {
-  if (!confirm('This will erase all configuration including WiFi, Matter pairing, and light settings. Continue?')) return;
-  try {
-    await fetch('/api/factory-reset', { method: 'POST' });
-    alert('Factory reset complete. Device will restart.');
-  } catch(e) {
-    alert('Failed to factory reset');
-  }
+function restartDevice() {
+  return restartBridge('/api/restart', 'Restart the bridge?',
+    'Restarting. Your lamps respond again in about half a minute.');
 }
 
-async function matterReset() {
-  if (!confirm('This will unpair the device from all Matter controllers (Apple Home, Google Home, etc). WiFi and light settings are preserved. Continue?')) return;
-  try {
-    await fetch('/api/matter-reset', { method: 'POST' });
-    alert('Matter reset complete. Device will restart and can be re-paired.');
-  } catch(e) {
-    alert('Failed to reset Matter');
-  }
+function matterReset() {
+  return restartBridge('/api/matter-reset',
+    'Unpair from every smart home app? Your WiFi and WLED devices stay, but rooms and automations in those apps are lost.',
+    'Unpaired. The bridge restarts and can be paired again.');
 }
 
-async function restartDevice() {
-  if (!confirm('Restart the bridge?')) return;
-  try {
-    await fetch('/api/restart', { method: 'POST' });
-    document.getElementById('wifiStatus').textContent = 'Restarting...';
-    document.getElementById('matterStatus').textContent = '...';
-  } catch(e) { /* expected - device is restarting */ }
+function factoryReset() {
+  return restartBridge('/api/factory-reset',
+    'Erase everything? This removes the WiFi network, the WLED devices, the pairing and your PIN.',
+    'Erased. The bridge restarts and opens its hotspot.');
 }
 
-function uploadOTA() {
-  const fileInput = document.getElementById('otaFile');
-  if (!fileInput.files.length) { alert('Please select a firmware file'); return; }
-  if (!confirm('Upload and flash firmware? The device will restart after flashing.')) return;
+// ---- Firmware update ----
 
-  const file = fileInput.files[0];
-  const formData = new FormData();
-  formData.append('firmware', file);
+// Not with request(): only XMLHttpRequest reports the progress
+function sendFirmware(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('firmware', file);
+    const xhr = new XMLHttpRequest();
+    xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(Math.round(100 * e.loaded / e.total)); };
+    xhr.onload = () => xhr.status === 200 ? resolve() : reject(new Error('Update failed: ' + xhr.responseText));
+    xhr.onerror = () => reject(new Error('Update failed: the connection to the bridge was lost'));
+    xhr.open('POST', '/api/ota');
+    xhr.setRequestHeader('X-Pin', sessionStorage.getItem(PIN_KEY) || '');
+    xhr.send(form);
+  });
+}
 
-  const xhr = new XMLHttpRequest();
-  const progress = document.getElementById('otaProgress');
-  const bar = document.getElementById('otaBar');
-  const status = document.getElementById('otaStatus');
-
-  progress.style.display = 'block';
-  status.textContent = 'Uploading...';
-  bar.style.width = '0%';
-
-  xhr.upload.addEventListener('progress', function(e) {
-    if (e.lengthComputable) {
-      const pct = Math.round((e.loaded / e.total) * 100);
-      bar.style.width = pct + '%';
-      status.textContent = 'Uploading: ' + pct + '%';
+function updateFirmware() {
+  return attempt(async () => {
+    const file = byId('otaFile').files[0];
+    if (!file) throw new Error('Choose a firmware file first');
+    if (!confirm('Install ' + file.name + '? The bridge restarts afterwards.')) return;
+    await getJson('/api/settings');  // asks for the PIN before the long upload
+    byId('otaProgress').hidden = false;
+    byId('otaButton').disabled = true;
+    try {
+      await sendFirmware(file, percent => {
+        byId('otaBar').style.width = percent + '%';
+        byId('otaStatus').textContent = percent < 100 ? 'Uploading: ' + percent + '%' : 'Installing...';
+      });
+      byId('otaStatus').textContent = 'Installed. The bridge restarts, reload this page in half a minute.';
+    } catch (e) {
+      byId('otaStatus').textContent = e.message;
+    } finally {
+      byId('otaButton').disabled = false;
     }
   });
+}
 
-  xhr.addEventListener('load', function() {
-    if (xhr.status === 200) {
-      bar.style.width = '100%';
-      status.textContent = 'Flashing complete! Device is restarting...';
-      status.style.color = '#00d4ff';
-    } else {
-      status.textContent = 'Upload failed: ' + xhr.responseText;
-      status.style.color = '#e74c3c';
-    }
+// ---- Logs ----
+
+let logTimer = null;
+
+function refreshLogs() {
+  return attempt(async () => {
+    const output = byId('logOutput');
+    output.textContent = await (await request('/api/logs')).text();
+    output.scrollTop = output.scrollHeight;
   });
+}
 
-  xhr.addEventListener('error', function() {
-    status.textContent = 'Upload failed (network error)';
-    status.style.color = '#e74c3c';
+function clearLogs() {
+  return attempt(async () => {
+    await post('/api/logs/clear');
+    byId('logOutput').textContent = 'Nothing logged yet.';
   });
+}
 
-  xhr.open('POST', '/api/ota');
-  xhr.send(formData);
+function stopLogRefresh() {
+  clearInterval(logTimer);
+  byId('logAutoRefresh').checked = false;
+}
+
+function toggleLogAutoRefresh() {
+  clearInterval(logTimer);
+  if (!byId('logAutoRefresh').checked) return;
+  refreshLogs();
+  logTimer = setInterval(refreshLogs, 3000);
 }
 
 // ---- Usage Reporting ----
 let usageInfo = null;
 
 async function checkUsageReport() {
-  if (isApMode) return; // no internet access in AP mode
+  if (bridgeStatus.apMode) return; // no internet access in AP mode
   try {
-    const r = await fetch('/api/usage-info');
-    usageInfo = await r.json();
+    usageInfo = await getJson('/api/usage-info');
     if (usageInfo.alwaysReport) {
       await sendUsageReport(usageInfo);
       await saveUsageConsent(true, true);
@@ -113,18 +117,18 @@ async function checkUsageReport() {
 
 function showUsagePrompt(info) {
   const isInstall = !info.previousVersion || info.previousVersion === '0.0.0';
-  document.getElementById('usageModalTitle').textContent = isInstall
+  byId('usageModalTitle').textContent = isInstall
     ? 'Thank you for installing Matter WiFi WLED Bridge!'
     : 'Matter WiFi WLED Bridge updated!';
-  document.getElementById('usageModalDesc').textContent = isInstall
+  byId('usageModalDesc').textContent = isInstall
     ? 'You are running version ' + info.version + '.'
     : 'Updated from ' + info.previousVersion + ' to ' + info.version + '.';
-  document.getElementById('usageModal').showModal();
+  byId('usageModal').showModal();
 }
 
 async function usageRespond(consent) {
-  document.getElementById('usageModal').close();
-  const remember = document.getElementById('usageSaveChoice').checked;
+  byId('usageModal').close();
+  const remember = byId('usageSaveChoice').checked;
   if (consent && usageInfo) {
     try { await sendUsageReport(usageInfo); } catch(e) { console.log('Usage report failed:', e); }
   }
@@ -155,45 +159,6 @@ async function sendUsageReport(info) {
 
 async function saveUsageConsent(consent, remember) {
   try {
-    await fetch('/api/usage-consent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ consent, remember })
-    });
+    await post('/api/usage-consent', { consent, remember });
   } catch(e) { console.log('Failed to save consent:', e); }
 }
-
-// ---- Device Logs ----
-let logAutoTimer = null;
-
-async function refreshLogs() {
-  const el = document.getElementById('logOutput');
-  try {
-    const r = await fetch('/api/logs');
-    const text = await r.text();
-    el.textContent = text;
-    el.scrollTop = el.scrollHeight;
-  } catch(e) {
-    el.textContent = 'Failed to load logs: ' + e.message;
-  }
-}
-
-async function clearLogs() {
-  try {
-    await fetch('/api/logs/clear', { method: 'POST' });
-    document.getElementById('logOutput').textContent = '(log buffer cleared)';
-  } catch(e) {
-    alert('Failed to clear logs: ' + e.message);
-  }
-}
-
-function toggleLogAutoRefresh() {
-  if (document.getElementById('logAutoRefresh').checked) {
-    refreshLogs();
-    logAutoTimer = setInterval(refreshLogs, 3000);
-  } else {
-    clearInterval(logAutoTimer);
-    logAutoTimer = null;
-  }
-}
-

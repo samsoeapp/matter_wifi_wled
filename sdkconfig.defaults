@@ -39,3 +39,11 @@ CONFIG_LWIP_MAX_SOCKETS=24
 # doesn't compile as C++20
 # CONFIG_SUPPORT_CLOSURE_CONTROL_CLUSTER is not set
 # CONFIG_SUPPORT_CLOSURE_DIMENSION_CLUSTER is not set
+
+# Shows how busy the processor is in the settings page
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+# Leave about 25 KB more memory for Matter devices. WiFi gets slower, but still
+# far faster than needed here.
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set

@@ -6,12 +6,18 @@ int failedChecks = 0;
 
 void testBridgeConfig();
 void testLightInbox();
+void testLogRing();
+void testMatterPairing();
+void testPinGuard();
 void testWledProtocol();
 void testWebSocketFrames();
 
 int main() {
   testBridgeConfig();
   testLightInbox();
+  testLogRing();
+  testMatterPairing();
+  testPinGuard();
   testWledProtocol();
   testWebSocketFrames();
   if (failedChecks == 0) printf("all passed\n");

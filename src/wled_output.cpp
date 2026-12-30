@@ -3,7 +3,7 @@
  */
 
 #include "wled_output.h"
-#include "web_ui.h"
+#include "wifi_manager.h"
 #include "wled_http.h"
 
 WledOutput wledOutput;

@@ -8,36 +8,43 @@
 
 #include <stdio.h>
 
-void buildQRPayload(uint32_t passcode, uint16_t discriminator, char *out, size_t outLen) {
-  static const char kBase38[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.";
+static const size_t QR_BYTES = 11;
 
-  const uint16_t vendor_id   = 0xFFF1;
-  const uint16_t product_id  = 0x8000;
-  const uint8_t  flow        = 0;
-  const uint16_t rendezvous  = 4; // OnNetwork
-
-  uint8_t buf[12] = {};
-  uint64_t lo = 0, hi = 0;
-  lo |= ((uint64_t)(vendor_id)  & 0xFFFF) << 3;
-  lo |= ((uint64_t)(product_id) & 0xFFFF) << 19;
-  lo |= ((uint64_t)(flow)       & 0x3)    << 35;
-  lo |= ((uint64_t)(rendezvous) & 0xFFF)  << 37;
-  lo |= ((uint64_t)(discriminator & 0xFFF)) << 49;
-  lo |= ((uint64_t)(passcode & 0x7)) << 61;
-  hi  = (uint64_t)(passcode >> 3) & 0xFFFFFF;
-  for (int i = 0; i < 8; i++) buf[i] = (lo >> (8*i)) & 0xFF;
-  for (int i = 0; i < 3; i++) buf[8+i] = (hi >> (8*i)) & 0xFF;
-
-  char encoded[20] = {};
-  int pos = 0;
-  for (int i = 0; i < 9; i += 3) {
-    uint32_t val = buf[i] | ((uint32_t)buf[i+1] << 8) | ((uint32_t)buf[i+2] << 16);
-    for (int j = 0; j < 5; j++) { encoded[pos++] = kBase38[val % 38]; val /= 38; }
+// Appends the lowest `count` bits of a value, lowest bit first
+static void putBits(uint8_t *bytes, uint8_t& position, uint32_t value, uint8_t count) {
+  for (uint8_t i = 0; i < count; i++, position++) {
+    if ((value >> i) & 1) bytes[position / 8] |= 1 << (position % 8);
   }
-  uint32_t val = buf[9] | ((uint32_t)buf[10] << 8);
-  for (int j = 0; j < 3; j++) { encoded[pos++] = kBase38[val % 38]; val /= 38; }
-  encoded[pos] = '\0';
+}
 
+// Every 3 bytes become 5 characters, the 2 that remain become 4
+static void encodeBase38(const uint8_t *bytes, char *out) {
+  static const char LETTERS[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.";
+  for (size_t i = 0; i < QR_BYTES; i += 3) {
+    bool isWhole = i + 3 <= QR_BYTES;
+    uint32_t value = bytes[i] | (bytes[i + 1] << 8);
+    if (isWhole) value |= static_cast<uint32_t>(bytes[i + 2]) << 16;
+    for (uint8_t j = 0; j < (isWhole ? 5 : 4); j++) {
+      *out++ = LETTERS[value % 38];
+      value /= 38;
+    }
+  }
+  *out = '\0';
+}
+
+void buildQRPayload(uint32_t passcode, uint16_t discriminator, char *out, size_t outLen) {
+  uint8_t bytes[QR_BYTES] = {};
+  uint8_t position = 0;
+  putBits(bytes, position, 0, 3);        // version
+  putBits(bytes, position, 0xFFF1, 16);  // vendor ID
+  putBits(bytes, position, 0x8000, 16);  // product ID
+  putBits(bytes, position, 0, 2);        // standard pairing flow
+  putBits(bytes, position, 4, 8);        // found on the network, not over Bluetooth
+  putBits(bytes, position, discriminator, 12);
+  putBits(bytes, position, passcode, 27);  // the last 4 bits stay empty
+
+  char encoded[20];
+  encodeBase38(bytes, encoded);
   snprintf(out, outLen, "MT:%s", encoded);
 }
 

@@ -1,7 +1,7 @@
 /*
  * Matter WiFi WLED Bridge - HTTP Log Ring Buffer
  *
- * Captures ESP_LOG* output into a 32 KB ring buffer via esp_log_set_vprintf
+ * Captures ESP_LOG* output into a 16 KB ring buffer via esp_log_set_vprintf
  * so recent log history can be fetched over HTTP at any time without needing
  * a live serial connection.
  *
@@ -16,20 +16,21 @@
 
 #pragma once
 
+#include "log_ring.h"
+
 #include <stddef.h>
 
 /** Install the vprintf hook and initialise the ring buffer. */
 void logBufferInit();
 
+/** Start at the oldest stored line. */
+LogRing::Reader logBufferStartReading();
+
 /**
- * Copy the ring buffer contents (oldest → newest) into @p out.
- * At most @p maxLen-1 bytes are written; always NUL-terminates.
- * @return Number of bytes written (excluding NUL).
+ * Copy the next piece of the log into @p out (not NUL-terminated).
+ * @return Number of bytes written, 0 at the end.
  */
-size_t logBufferRead(char *out, size_t maxLen);
+size_t logBufferRead(LogRing::Reader &reader, char *out, size_t maxLen);
 
-/** Number of bytes currently stored (0 → LOG_BUF_SIZE). */
-size_t logBufferSize();
-
-/** Zero the ring buffer. */
+/** Empty the ring buffer. */
 void logBufferClear();

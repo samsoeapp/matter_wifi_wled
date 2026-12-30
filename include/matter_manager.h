@@ -53,6 +53,9 @@ void matterLoop();
 
 bool matterIsStarted();
 
+// Devices left out because the bridge is short on memory
+uint8_t matterNotSharedCount();
+
 // Unpair from all smart home apps and restart. WiFi credentials and the
 // configuration stay. May be called from any task.
 void matterFactoryReset();

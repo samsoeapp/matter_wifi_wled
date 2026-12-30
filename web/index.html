@@ -9,23 +9,47 @@
 </head>
 <body>
 <header>
-  <h1>Matter WLED Bridge</h1>
+  <div class="heading">
+    <h1>Matter WLED Bridge</h1>
+    <button class="btn icon" popovertarget="menu" id="menuButton" aria-label="Menu">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <nav id="menu" popover onclick="this.hidePopover()">
+      <a href="#">Home</a>
+      <a href="#settings">Settings</a>
+      <button onclick="restartDevice()">Restart</button>
+    </nav>
+  </div>
   <dl class="status">
     <div><dt>WiFi</dt><dd id="wifiStatus">...</dd></div>
-    <div><dt>Matter</dt><dd id="matterStatus">...</dd></div>
-    <div><dt>WLED devices</dt><dd id="lightCountStatus">0</dd></div>
+    <div><dt>Matter server</dt><dd id="matterStatus">...</dd></div>
+    <div><dt>Smart home</dt><dd id="homeStatus">...</dd></div>
   </dl>
 </header>
 
-<main>
+<main id="homePage">
   <section class="card" id="wifiSetup" hidden>
     <h2>Connect to your WiFi</h2>
     <label for="wifiSSID">Network name</label>
-    <input type="text" id="wifiSSID" autocomplete="off">
+    <input type="text" id="wifiSSID" autocomplete="off" autocapitalize="off">
     <label for="wifiPass">Password</label>
     <input type="password" id="wifiPass">
-    <button class="btn primary" onclick="saveWifi()">Connect</button>
+    <button class="btn primary" onclick="connectTo('wifiSSID', 'wifiPass')">Connect</button>
   </section>
+
+  <section class="card" id="pairingCard" hidden>
+    <h2>Pair with a smart home app</h2>
+    <div id="pairingOpen">
+      <p class="hint">Add a new device in Apple Home, Google Home or Alexa and scan this code. You only do this once: new lamps, segments and presets appear by themselves.</p>
+      <div class="codes" id="firstCodes"></div>
+    </div>
+    <div id="pairingClosed" hidden>
+      <p class="hint">Pairing closes after 15 minutes. Open it again when you're ready to add the bridge.</p>
+      <button class="btn primary" onclick="startPairing()">Pair</button>
+    </div>
+  </section>
+
+  <p class="notice" id="notShared" hidden></p>
 
   <section class="card">
     <div class="heading">
@@ -34,44 +58,107 @@
     </div>
     <ul id="lightList"><li class="empty">Loading</li></ul>
   </section>
+</main>
 
-  <section class="card" id="pairingCard" hidden>
-    <h2>Pair with a smart home app</h2>
-    <p class="hint">Use this code to add the bridge in Apple Home, Google Home or Alexa. You only do this once: new lamps, segments and presets appear by themselves.</p>
-    <p class="code" id="pairingCode"></p>
-    <p class="hint">QR code: <a id="qrLink" target="_blank" rel="noopener"></a></p>
+<main id="settingsPage" hidden>
+  <div class="heading page-title">
+    <h2>Settings</h2>
+    <a href="#">Back to home</a>
+  </div>
+
+  <p class="notice" id="defaultPin" hidden>You still use the standard PIN 0000. Anyone on your WiFi can guess it, so <a href="#settings" onclick="byId('newPin').focus()">choose your own</a>.</p>
+
+  <section class="card">
+    <h2>System</h2>
+    <ul id="meters"><li class="detail">Loading</li></ul>
+    <dl class="facts" id="facts"></dl>
   </section>
 
-  <details class="card">
-    <summary>Firmware update</summary>
-    <label for="otaFile">Firmware file (.bin)</label>
-    <input type="file" accept=".bin" id="otaFile">
-    <button class="btn" type="button" onclick="uploadOTA()">Upload and install</button>
-    <div id="otaProgress" style="display:none">
-      <div class="progress"><div id="otaBar"></div></div>
-      <p class="hint" id="otaStatus">Uploading...</p>
+  <section class="card">
+    <h2>Smart home apps</h2>
+    <ul id="homeList"></ul>
+    <div id="pairingNow" hidden>
+      <p class="hint">Ready to pair. Add a new device in the app and scan this code within 15 minutes.</p>
+      <div class="codes" id="settingsCodes"></div>
     </div>
-  </details>
-
-  <details class="card">
-    <summary>Logs</summary>
     <div class="actions">
+      <button class="btn" id="pairButton" onclick="startPairing()">Pair</button>
+      <button class="btn danger" id="unpairButton" onclick="matterReset()">Unpair all apps</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>WiFi</h2>
+    <label for="newSSID">Network name</label>
+    <input type="text" id="newSSID" autocomplete="off" autocapitalize="off">
+    <label for="newPass">Password</label>
+    <input type="password" id="newPass" autocomplete="new-password">
+    <button class="btn" onclick="connectTo('newSSID', 'newPass')">Save and restart</button>
+    <p class="hint" id="hotspotHint"></p>
+  </section>
+
+  <section class="card">
+    <h2>Firmware</h2>
+    <p id="firmwareVersion"></p>
+    <p class="detail" id="boardInfo"></p>
+    <label for="otaFile">Update from a file (.bin)</label>
+    <input type="file" accept=".bin" id="otaFile">
+    <button class="btn" id="otaButton" onclick="updateFirmware()">Upload and install</button>
+    <div id="otaProgress" hidden>
+      <div class="progress"><div id="otaBar"></div></div>
+      <p class="hint" id="otaStatus" aria-live="polite"></p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Logs</h2>
+    <label for="logLevel">What to log</label>
+    <select id="logLevel" onchange="saveLogLevel()">
+      <option value="1">Only errors</option>
+      <option value="2">Errors and warnings</option>
+      <option value="3">Everything</option>
+    </select>
+    <div class="actions log-actions">
       <button class="btn" onclick="refreshLogs()">Refresh</button>
       <button class="btn" onclick="clearLogs()">Clear</button>
       <label class="inline"><input type="checkbox" id="logAutoRefresh" onchange="toggleLogAutoRefresh()"> Refresh automatically</label>
     </div>
     <pre id="logOutput">Choose Refresh to load the logs.</pre>
-  </details>
+  </section>
 
-  <details class="card">
-    <summary>Restart and reset</summary>
-    <div class="actions">
-      <button class="btn" onclick="restartDevice()">Restart</button>
-      <button class="btn" onclick="matterReset()">Unpair from smart home apps</button>
-      <button class="btn danger" onclick="factoryReset()">Erase everything</button>
+  <section class="card">
+    <h2>PIN</h2>
+    <p class="hint">Protects these settings. If you forget it, reinstall the bridge over USB with the erase option.</p>
+    <div class="row">
+      <div><label for="newPin">New PIN, 4 to 8 digits</label><input type="password" inputmode="numeric" maxlength="8" id="newPin" autocomplete="new-password"></div>
+      <div><label for="repeatPin">Repeat it</label><input type="password" inputmode="numeric" maxlength="8" id="repeatPin" autocomplete="new-password"></div>
     </div>
-  </details>
+    <div class="actions pin-actions">
+      <button class="btn" onclick="changePin()">Change PIN</button>
+      <button class="btn" onclick="lockSettings()">Lock settings</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Erase</h2>
+    <p class="hint">Removes the WiFi network, WLED devices, pairing and PIN, and starts over.</p>
+    <button class="btn danger" onclick="factoryReset()">Erase everything</button>
+  </section>
 </main>
+
+<dialog id="pinDialog" aria-labelledby="pinTitle" onclose="cancelPin()">
+  <form method="dialog" onsubmit="event.preventDefault(); submitPin();">
+    <h2 id="pinTitle">Enter your PIN</h2>
+    <p class="hint">The standard PIN is 0000.</p>
+    <input type="password" inputmode="numeric" maxlength="8" id="pinInput" aria-label="PIN" autocomplete="off" required>
+    <p class="error" id="pinError" role="alert"></p>
+    <div class="actions dialog-actions">
+      <span class="spacer"></span>
+      <button type="button" class="btn" onclick="byId('pinDialog').close()">Cancel</button>
+      <button type="submit" class="btn primary">Continue</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="editor" aria-labelledby="editorTitle">
   <form method="dialog" onsubmit="event.preventDefault(); if (!byId('saveButton').disabled) saveEditor();">
@@ -150,8 +237,11 @@
 
 <div id="toast" role="status"></div>
 
+<script src="bridge-api.js"></script>
+<script src="pairing-qr.js"></script>
 <script src="maintenance.js"></script>
 <script src="device-editor.js"></script>
+<script src="settings.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

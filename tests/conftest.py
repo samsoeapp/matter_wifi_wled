@@ -6,6 +6,7 @@ device address via environment variables or the defaults below.
 
 Environment variables:
   BRIDGE_HOST   — IP or hostname of the Matter WLED Bridge (default: 192.168.178.212)
+  BRIDGE_PIN    — PIN of the settings page (default: 0000)
   WLED_HOSTS    — Comma-separated WLED device IPs for verification (default: auto-detect from bridge config)
   CHIP_TOOL     — Path to chip-tool binary (optional, for Matter protocol tests)
 """
@@ -19,6 +20,7 @@ import time
 
 BRIDGE_HOST = os.environ.get("BRIDGE_HOST", "192.168.178.212")
 BRIDGE_URL = f"http://{BRIDGE_HOST}"
+BRIDGE_PIN = os.environ.get("BRIDGE_PIN", "0000")
 CHIP_TOOL = os.environ.get("CHIP_TOOL", "chip-tool")
 REQUEST_TIMEOUT = 10  # seconds
 
@@ -57,6 +59,12 @@ def pytest_collection_modifyitems(config, items):
 def bridge_url():
     """Base URL of the Matter WLED Bridge."""
     return BRIDGE_URL
+
+
+@pytest.fixture(scope="session")
+def pin_header():
+    """Gives access to the settings API."""
+    return {"X-Pin": BRIDGE_PIN}
 
 
 @pytest.fixture(scope="session")

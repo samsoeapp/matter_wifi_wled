@@ -74,8 +74,8 @@ class TestBridgeStatus:
             assert "Disabled" in bridge_status["matter"] or "Waiting" in bridge_status["matter"]
 
     def test_status_has_pairing_code_when_running(self, bridge_status):
-        """When Matter is running, pairing code should be present."""
-        if bridge_status.get("matter") == "Running":
+        """Until an app is paired, the status has the pairing code."""
+        if bridge_status.get("matter") == "Running" and not bridge_status["homes"]:
             assert "pairingCode" in bridge_status
             code = bridge_status["pairingCode"]
             assert isinstance(code, str)
@@ -83,12 +83,54 @@ class TestBridgeStatus:
             assert code.isdigit()
 
     def test_status_has_qr_payload_when_running(self, bridge_status):
-        """When Matter is running, QR payload should be present."""
-        if bridge_status.get("matter") == "Running":
+        """Until an app is paired, the status has the QR payload."""
+        if bridge_status.get("matter") == "Running" and not bridge_status["homes"]:
             assert "qrPayload" in bridge_status
             qr = bridge_status["qrPayload"]
             assert isinstance(qr, str)
             assert qr.startswith("MT:")
+            assert len(qr) == 22  # "MT:" and 11 bytes in base38
+
+    def test_status_hides_pairing_code_when_paired(self, bridge_status):
+        if bridge_status["homes"]:
+            assert "pairingCode" not in bridge_status
+            assert "qrPayload" not in bridge_status
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Settings
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.bridge
+class TestSettings:
+    """The settings API behind the PIN (BRIDGE_PIN, 0000 by default)."""
+
+    @pytest.mark.parametrize("path", ["settings", "metrics", "logs", "pairing"])
+    def test_needs_pin(self, bridge_url, path):
+        r = requests.get(f"{bridge_url}/api/{path}", timeout=REQUEST_TIMEOUT)
+        assert r.status_code == 401
+
+    def test_rejects_wrong_pin(self, bridge_url, pin_header):
+        r = requests.get(f"{bridge_url}/api/settings", headers={"X-Pin": "x"}, timeout=REQUEST_TIMEOUT)
+        assert r.status_code == 401
+        # The right PIN resets the count of wrong ones
+        r = requests.get(f"{bridge_url}/api/settings", headers=pin_header, timeout=REQUEST_TIMEOUT)
+        assert r.status_code == 200
+        assert r.json()["version"]
+
+    def test_metrics(self, bridge_url, pin_header):
+        r = requests.get(f"{bridge_url}/api/metrics", headers=pin_header, timeout=REQUEST_TIMEOUT)
+        assert r.status_code == 200
+        metrics = r.json()
+        assert all(0 <= load <= 100 for load in metrics["cpu"]["load"])
+        for name in ("memory", "extraMemory"):
+            if name in metrics:
+                assert 0 < metrics[name]["free"] < metrics[name]["total"]
+
+    def test_full_log_can_be_read(self, bridge_url, pin_header):
+        r = requests.get(f"{bridge_url}/api/logs", headers=pin_header, timeout=REQUEST_TIMEOUT)
+        assert r.status_code == 200
+        assert r.text
 
 
 # ─────────────────────────────────────────────────────────────────────────────

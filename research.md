@@ -31,8 +31,8 @@ ESP32 bridge — not a WLED usermod.
 Built with:
 - PlatformIO environments: `esp32s3` (default, 8MB), `esp32s3_16mb` (16MB), `esp32` (8MB, experimental)
 - Framework: `arduino, espidf` (dual framework — both run simultaneously)
-- Platform: `pioarduino/platform-espressif32 @ 55.03.37` (ESP-IDF 5.5.2)
-- ESP-IDF component: `espressif/esp_matter` (pulled via `idf_component.yml`)
+- Platform: `pioarduino/platform-espressif32 @ 55.03.313` (Arduino 3.3.13, ESP-IDF 5.5.6), needs PlatformIO 6.2
+- ESP-IDF component: `espressif/esp_matter` 1.5.1 (pulled via `idf_component.yml`), the version that this Arduino core is built against
 - Hardware: ESP32-S3-DevKitC-1 (8MB flash, default), ESP32-S3-DevKitC-1-N16R8 (16MB), ESP32 DevKit (8MB, experimental)
 
 Matter clusters exposed per endpoint:
@@ -146,7 +146,7 @@ server to malfunction and preventing commissioning.
 
 ### The fix: `esp_netif` helpers
 
-Created helper functions in `web_ui.cpp` that query `esp_netif` directly instead of
+`wifi_manager.cpp` has helper functions that query `esp_netif` directly instead of
 using Arduino WiFi:
 
 ```cpp
@@ -159,9 +159,8 @@ bool isWiFiConnected() {
 }
 ```
 
-Also created `getStaIPString()` and `getStaSSID()` helpers. Replaced all
-`WiFi.status()`, `WiFi.isConnected()`, `WiFi.localIP()`, `WiFi.SSID()` calls across
-`web_ui.cpp`, `wled_output.cpp`, and `wled_discovery.cpp`.
+`wifiIpAddress()` does the same for the address. Don't use `WiFi.status()`,
+`WiFi.isConnected()`, `WiFi.localIP()` or `WiFi.SSID()` outside `wifi_manager.cpp`.
 
 After this fix, **Google Home pairing succeeded and control works**.
 
@@ -210,7 +209,11 @@ The shared mDNS approach also saves ~24KB of flash by not linking the minimal mD
 
 `webSetup()` was starting in `WIFI_AP_STA` mode, causing WiFi mode toggling that confused
 Matter's WiFi driver. Fixed by using `WIFI_STA` only when saved WiFi credentials exist.
-AP mode is only used for initial WiFi configuration.
+AP mode is only used while there is no connection at startup.
+
+Because the mode can't be switched while Matter runs, the bridge restarts after 5 minutes
+without WiFi. It then connects or opens the hotspot, and from the hotspot it tries the
+network again every 3 minutes unless somebody is using it.
 
 ---
 
@@ -247,28 +250,11 @@ perfectly in the dual-framework environment.
 
 ### Architecture
 
-```
-┌─────────────────────────────────────────────────────┐
-│ esp_http_server (own FreeRTOS task)                  │
-│  ├── GET /              → handleRoot()              │
-│  ├── GET /api/status    → handleStatus()            │
-│  ├── GET /api/config    → handleConfig()            │
-│  ├── POST /api/config   → handleConfigPost()        │
-│  ├── GET /api/lights/state → handleLightState()     │
-│  ├── GET /api/events    → handleEvents()  [SSE]     │
-│  ├── GET /api/wled/discover → handleWledDiscover()  │
-│  ├── POST /api/matter/reset → handleMatterReset()   │
-│  ├── POST /api/ota      → handleOta()               │
-│  └── GET /*             → handleCaptive() [wildcard]│
-└─────────────────────────────────────────────────────┘
-         ↑                          ↑
-    REST requests              SSE push events
-    (normal req/resp)          (from webLoop)
-```
+The HTTP server runs in its own FreeRTOS task. The route tables are in `web_ui.cpp` and
+`web_settings.cpp`; `web_routes.cpp` registers them and checks the PIN of the settings.
 
-The HTTP server runs in its own FreeRTOS task, so `webLoop()` no longer needs to call
-`handleClient()`. Instead, `webLoop()` calls `ssePollAndPush()` which compares state
-snapshots and pushes events to the connected SSE client.
+`webLoop()` calls `webEventsLoop()`, which compares state snapshots and pushes events to the
+connected SSE client.
 
 ### SSE event types
 
@@ -284,15 +270,14 @@ snapshots and pushes events to the connected SSE client.
 config UI). A new connection closes the previous one.
 
 **Async handoff:** The `handleEvents()` handler sends initial events via
-`httpd_resp_send_chunk()`, then calls `httpd_req_async_handler_begin()` to detach the
-request from the worker thread. The socket file descriptor is stored in `sseFd` for
+a raw socket write, after `httpd_req_async_handler_begin()` detached the request from
+the worker thread. The socket file descriptor is stored in `sseFd` for
 later direct writes via `httpd_socket_send()`.
 
 **Change detection:** `StatusSnapshot` and `LightSnapshot` structs capture current state
-each loop iteration. Field-by-field comparison (status) or `memcmp` (lights) detects
-changes without building JSON every cycle.
+each loop iteration. A `memcmp` detects changes without building JSON every cycle.
 
-**Session close callback:** `httpd_config_t.close_fn` is set to `sseSessionCloseCb()`.
+**Session close callback:** `httpd_config_t.close_fn` is set to `onWebSessionClosed()`.
 This fires for **every** session close (not just SSE), so it checks `sockfd == sseFd`.
 When `close_fn` is set, the server does **not** close the socket automatically — the
 callback must call `close(sockfd)` manually.
@@ -303,27 +288,9 @@ connections.
 
 ### Client-side implementation
 
-The frontend JavaScript uses `EventSource` with a polling fallback:
-
-```javascript
-function startSSE() {
-  evtSource = new EventSource('/api/events');
-  evtSource.addEventListener('status', (e) => applyStatus(JSON.parse(e.data)));
-  evtSource.addEventListener('lightstate', (e) => applyLightStates(JSON.parse(e.data)));
-  evtSource.onerror = () => {
-    if (evtSource.readyState === EventSource.CLOSED) {
-      // SSE permanently failed — fall back to polling
-      setInterval(pollStatus, 3000);
-      setInterval(pollLights, 3000);
-    }
-    // Otherwise EventSource auto-reconnects
-  };
-}
-```
-
-The `applyStatus()` and `applyLightStates()` functions are shared between SSE event
-handlers and the initial REST `fetch()` calls, so the same DOM update logic runs
-regardless of how the data arrives.
+`startEvents()` in `web/app.js` uses `EventSource` and falls back to polling when the browser
+gives up on it. `applyStatus()` and `applyLightStates()` handle both, so the page updates the
+same way however the data arrives.
 
 ### Key pitfall: blocking handler
 
@@ -388,43 +355,28 @@ r -= w; g -= w; b -= w;
 
 ### The problem
 
-`esp_matter::attribute::update()` fires `_attrCb` with `POST_UPDATE` **synchronously** in
-the same call stack. Without protection, `syncToMatter()` calling `attribute::update()`
-triggers `_attrCb`, which sets dirty flags, causing `applyPending()` to overwrite state on
-the next loop iteration — a feedback loop.
+`esp_matter::attribute::update()` calls the attribute callback with `POST_UPDATE`
+**synchronously** in the same call stack. Without protection, every report to Matter comes
+back as a command: a feedback loop.
 
-### The fix: `mSyncing` flag
+### The fix: look at the calling task
 
-```cpp
-static bool mSyncing = false;
+All reports are written by the Arduino loop task, and all commands from controllers arrive on
+the Matter task. `onMatterAttribute()` ignores calls on the loop task. An earlier version used
+a global "syncing" flag, which also discarded commands for other lights that arrived during a
+report.
 
-static esp_err_t _attrCb(...) {
-    if (mSyncing) return ESP_OK;  // suppress re-entry
-    // ... set dirty flags ...
-}
+### From attributes to commands
 
-static void syncToMatter() {
-    mSyncing = true;
-    esp_matter::attribute::update(...);
-    mSyncing = false;
-}
-```
-
-### Per-attribute dirty flags
-
-Separate dirty flags (`onDirty`, `briDirty`, `hsDirty`, `ctDirty`) ensure that
-`applyPending()` only applies state that actually arrived from Matter. Without this,
-a brightness command from Matter would also reset the color (because the stale pending
-color value is zero).
+A controller changes one attribute at a time. `LightInbox` collects them until they belong
+together, and returns one command with only what really changed. Otherwise a brightness
+command would also reset the color.
 
 ### Thread safety
 
-Matter attribute callbacks run on the **Matter RTOS task** (Core 0 on ESP32-S3). The
-Arduino `loop()` runs on Core 1. The dirty-flag transfer model works without a mutex
-because each flag is a single volatile boolean — the worst case is a one-frame delay.
-
-If porting to a single-core chip, add `portENTER_CRITICAL` / `portEXIT_CRITICAL` around
-the snapshot-and-clear step in `applyPending()`.
+The Matter task fills the inboxes while the loop task empties them. A spinlock (`mSlotMux`)
+guards the inboxes and slots. Color conversion is too slow for a critical section, so the loop
+works on a copy.
 
 ### Level Control minimum value
 
@@ -486,7 +438,7 @@ attributes that controllers read for display names:
 
 ### Implementation details
 
-Key esp_matter API calls in `matterSetup()`:
+Key esp_matter API calls (simplified from `matter_endpoints.cpp`):
 
 ```cpp
 // 1. Create aggregator endpoint
@@ -497,8 +449,8 @@ mAggregator = esp_matter::endpoint::aggregator::create(
 // 2. For each light, create bridged_node + composite extended_color_light
 esp_matter::endpoint::bridged_node::config_t bridgedCfg;
 bridgedCfg.bridged_device_basic_information.reachable = true;
-esp_matter::endpoint_t *ep = esp_matter::endpoint::bridged_node::create(
-    mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, nullptr);
+esp_matter::endpoint_t *ep = esp_matter::endpoint::bridged_node::resume(
+    mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, endpointId, nullptr);
 esp_matter::endpoint::set_parent_endpoint(ep, mAggregator);
 esp_matter::endpoint::extended_color_light::add(ep, &lightCfg);
 
@@ -514,6 +466,9 @@ esp_matter::cluster::bridged_device_basic_information::attribute::create_unique_
 
 ### Important caveats
 
+- `bridged_node::resume()` creates an endpoint with an ID of our choice, but only below the
+  SDK's stored "lowest unused endpoint ID". `reserveEndpointIds()` raises that value in NVS
+  before Matter starts.
 - `bridged_node::create()` automatically ORs in `ENDPOINT_FLAG_DESTROYABLE` — no need to
   set it explicitly.
 - `bridged_node::create()` creates the `bridged_device_basic_information` cluster but only
@@ -547,7 +502,10 @@ All Matter and application data lives in the default `nvs` partition:
 | `CHIP_KVS` | Fabric keys, ACLs, group keys | `KeyValueStoreManagerImpl.h` |
 | `esp_matter_kvs` | Attribute persistent storage | `esp_matter_nvs.h` |
 | `node` | Minimum endpoint ID counter | `esp_matter_core.cpp` |
-| `matter_wled` | Light configuration (application data) | `config_store.cpp` |
+| `matter_wled` | Shared devices and their endpoint IDs | `config_store.cpp` |
+| `mtwled_wifi` | WiFi network | `wifi_manager.cpp` |
+| `mtwled_set` | PIN and log level | `bridge_settings.cpp` |
+| `usage` | Consent for usage reporting | `usage_reporter.cpp` |
 
 ### Full NVS erase (nuclear option)
 
@@ -613,7 +571,10 @@ Computed per Matter Core Spec §5.1.3. The 88-bit payload encodes vendor ID, pro
 commissioning flow (0=Standard), rendezvous info (4=OnNetwork), discriminator, and
 passcode into a base-38 string prefixed with `MT:`.
 
-Default: `MT:Y.K90AFN00-W362MV6`
+Default: `MT:Y.K90AFN00KA0648G00`
+
+The field for rendezvous info has 8 bits, and the last 2 of the 11 bytes become 4 characters.
+Firmware 0.1.0 used 12 bits and 3 characters, so apps refused its code.
 
 ### mDNS advertisement
 
@@ -628,42 +589,37 @@ TXT: PI= PH=33 CM=1 D=3840 VP=65521+32768
 
 ### IRAM
 
-IRAM usage varies by target:
+The ESP32-S3 shares its internal memory between code and data, so everything that moves out of
+IRAM becomes free memory. The WiFi code is therefore kept in flash
+(`CONFIG_ESP_WIFI_IRAM_OPT` and `CONFIG_ESP_WIFI_RX_IRAM_OPT` off). The classic ESP32 has a
+separate IRAM.
 
-| Target | IRAM Used | IRAM Free | Notes |
-|--------|-----------|-----------|-------|
-| ESP32-S3 | ~100% | ~0 | Near limit — avoid new `IRAM_ATTR` code |
-| ESP32 (classic) | ~82% | ~24KB | Healthy margin |
-
-If adding new code marked `IRAM_ATTR`, the linker will error with `IRAM segment overflow`. Mitigation:
+If new code marked `IRAM_ATTR` gives an `IRAM segment overflow`:
 - Remove `IRAM_ATTR` from non-ISR code
 - Set `CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y` in sdkconfig
 
-### Flash usage
+### Memory for Matter devices
 
-Current firmware is ~1.95–1.98MB of a 3MB app partition (~62–63%). There is room for growth.
-All targets use 8MB flash minimum with OTA support (two 3MB app partitions).
+The Matter SDK describes a light in hundreds of small allocations, several KB in total. An
+ESP32-S3 without PSRAM ran out of memory after 7 of 16 shared devices (30 KB free, 7 KB at the
+lowest point). `matter_manager.cpp` stops adding devices below 40 KB and the web page says how
+many are missing.
 
-### RAM usage
+`sdkconfig.defaults.esp32s3` therefore turns on octal PSRAM and lets `malloc()` use it for
+anything over 16 bytes. With `CONFIG_SPIRAM_IGNORE_NOTFOUND` a board without it should still
+start. Neither case has been tested on hardware yet.
 
-~31–32% of SRAM used on both targets. ESP32-S3 N16R8 variant has 8MB PSRAM available for
-heap allocations; classic ESP32 relies on internal 320KB SRAM only (no PSRAM unless board has it).
+### Size per target
 
-### Multi-target support
-
-The firmware compiles and links successfully for both ESP32-S3 and classic ESP32:
-
-| Target | Flash (of 3MB) | IRAM | DRAM | Status |
-|--------|---------------|------|------|--------|
-| `esp32s3` | 63% (1.98MB) | ~100% | 32% | Production ready |
-| `esp32s3_16mb` | 63% (1.98MB) | ~100% | 32% | Production ready |
-| `esp32` | 62% (1.95MB) | 82% | 31% | Experimental |
+| Target | Flash (of 3MB) | Static RAM | Status |
+|--------|---------------|------------|--------|
+| `esp32s3` | 66% (2.07MB) | 44% | Recommended |
+| `esp32` | 64% (2.03MB) | 43% | Experimental |
 
 Classic ESP32 notes:
 - Bootloader offset is `0x1000` (vs `0x0` on ESP32-S3)
 - Flash mode is `dio` (vs `qio` on ESP32-S3)
 - Dual-core, so meets Matter's multi-thread requirements
-- No runtime testing yet — builds and links but not verified on hardware
 
 ### ESP32 compatibility
 
@@ -771,6 +727,19 @@ minimum is 1.
 
 **Fix:** `fix_nodelist.py` monkey-patches the function to flatten NodeLists.
 
+### 12. Log page shows "OOM"
+
+**Cause:** `GET /api/logs` copied the whole log into one block, which fragmented memory
+couldn't provide.
+
+**Fix:** `LogRing` is read and sent in pieces of 1 KB.
+
+### 13. Build fails with `No module named 'SCons.Tool.FortranCommon'`
+
+**Cause:** PlatformIO 6.2 needs a newer SCons than platform 55.03.37 installs.
+
+**Fix:** Update both together. The build action installs a fixed PlatformIO version.
+
 ---
 
 ## Key File Locations
@@ -779,9 +748,10 @@ minimum is 1.
 
 | File | Purpose |
 |------|---------|
-| `platformio.ini` | Board, framework, dependencies, build flags (3 envs: esp32s3, esp32s3_16mb, esp32) |
+| `platformio.ini` | Board, framework, dependencies, build flags (4 envs: esp32s3, esp32s3_16mb, esp32, esp32_4mb) |
 | `CMakeLists.txt` | IDF component build, C++20 downgrade |
 | `sdkconfig.defaults` | FreeRTOS HZ, Arduino autostart, mbedtls HKDF, shared mDNS (`USE_MINIMAL_MDNS=n`) |
+| `sdkconfig.defaults.esp32s3` | PSRAM, only for the ESP32-S3 |
 | `idf_component.yml` | ESP-IDF component manifest (esp_matter dependency) |
 | `partitions/matter_wled_8MB.csv` | 8MB flash layout (default — used by esp32s3 and esp32) |
 | `partitions/matter_wled_16MB.csv` | 16MB flash layout (used by esp32s3_16mb) |
@@ -793,18 +763,12 @@ minimum is 1.
 |------|---------|
 | `setup_matter_component.py` | Copies idf_component.yml to src/, patches TypeTraits.h |
 | `generate_embed_files.py` | Generates .S cert files, patches TypeTraits.h post-CMake |
+| `generate_web_assets.py` | Packs `web/` into one compressed page |
 | `fix_nodelist.py` | Monkey-patches CollectBuildFiles for NodeList flattening |
 
 ### Source files
 
-| File | Purpose |
-|------|---------|
-| `src/main.cpp` | Entry point, setup/loop, ArduinoOTA |
-| `src/matter_manager.cpp` | Matter stack: bridge topology (aggregator + bridged nodes), callbacks, pairing codes, NVS naming |
-| `src/web_ui.cpp` | esp_http_server, REST API, SSE event stream, WiFi manager, esp_netif helpers |
-| `src/config_store.cpp` | NVS persistence for light configuration |
-| `src/wled_discovery.cpp` | mDNS WLED device discovery |
-| `src/wled_output.cpp` | HTTP POST to WLED JSON API |
+See [README.md](README.md#source-files).
 
 ### CI/CD and installer
 

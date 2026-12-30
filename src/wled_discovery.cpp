@@ -18,14 +18,14 @@
  * WLED devices advertise as _wled._tcp (dedicated service type) with a
  * TXT record containing the MAC address.
  *
- * Uses ESP-IDF's esp_http_client (native, no Arduino SSL dependency).
+ * The requests themselves are in wled_http.cpp.
  */
 
 #include "wled_discovery.h"
-#include "web_ui.h"
+#include "wifi_manager.h"
+#include "wled_http.h"
 #include <mdns.h>
 #include <ArduinoJson.h>
-#include <esp_http_client.h>
 #include <esp_netif.h>
 #include <cstring>
 #include <esp_log.h>
@@ -36,86 +36,15 @@ static const char* TAG = "Discovery";
 // slow devices like HD panels with 4096+ LEDs, but short enough for good UX)
 static const int DISCOVERY_HTTP_TIMEOUT_MS = 5000;
 
-// Buffer for HTTP response body (WLED /json/info can be large on WLED-MM
-// devices with matrix configs — typically 400-2000 bytes, up to ~4KB)
-static const int RESPONSE_BUF_SIZE = 4096;
-
 // Track whether we've initialised mDNS from this module
 static bool sMdnsReady = false;
 
-// HTTP event handler to collect response data
-static esp_err_t httpEventHandler(esp_http_client_event_t* evt) {
-  // We use the user_data field to point to a simple struct for buffering
-  struct HttpBuf {
-    char* buf;
-    int   len;
-    int   capacity;
-  };
-
-  HttpBuf* hb = static_cast<HttpBuf*>(evt->user_data);
-  if (!hb) return ESP_OK;
-
-  switch (evt->event_id) {
-    case HTTP_EVENT_ON_DATA:
-      if (hb->len + evt->data_len < hb->capacity) {
-        memcpy(hb->buf + hb->len, evt->data, evt->data_len);
-        hb->len += evt->data_len;
-        hb->buf[hb->len] = '\0';
-      }
-      break;
-    default:
-      break;
-  }
-  return ESP_OK;
-}
-
 // Query a single WLED device for its info
 static bool queryWledInfo(const char* host, uint16_t port, WledDeviceInfo& info) {
-  char url[128];
-  if (port != 80) {
-    snprintf(url, sizeof(url), "http://%s:%u/json/info", host, port);
-  } else {
-    snprintf(url, sizeof(url), "http://%s/json/info", host);
-  }
-
-  // Allocate response buffer on stack
-  char responseBuf[RESPONSE_BUF_SIZE];
-  responseBuf[0] = '\0';
-
-  struct HttpBuf {
-    char* buf;
-    int   len;
-    int   capacity;
-  } httpBuf = { responseBuf, 0, RESPONSE_BUF_SIZE };
-
-  esp_http_client_config_t config = {};
-  config.url = url;
-  config.method = HTTP_METHOD_GET;
-  config.timeout_ms = DISCOVERY_HTTP_TIMEOUT_MS;
-  config.event_handler = httpEventHandler;
-  config.user_data = &httpBuf;
-  config.disable_auto_redirect = false;
-
-  esp_http_client_handle_t client = esp_http_client_init(&config);
-  if (!client) {
-    return false;
-  }
-
-  esp_err_t err = esp_http_client_perform(client);
-  int status = esp_http_client_get_status_code(client);
-  esp_http_client_cleanup(client);
-
-  if (err != ESP_OK || status != 200) {
-    return false;
-  }
-
-  // Parse JSON response
-  JsonDocument doc;
-  DeserializationError jsonErr = deserializeJson(doc, responseBuf, httpBuf.len);
-  if (jsonErr) {
-    ESP_LOGW(TAG, "JSON parse error from %s: %s", host, jsonErr.c_str());
-    return false;
-  }
+  JsonDocument filter, doc;
+  for (const char* key : {"name", "mac", "ver"}) filter[key] = true;
+  for (const char* key : {"count", "rgbw", "cct"}) filter["leds"][key] = true;
+  if (!wledGetJson(host, port, "/json/info", filter, doc, DISCOVERY_HTTP_TIMEOUT_MS)) return false;
 
   // Extract device info
   const char* name = doc["name"] | "WLED";
@@ -236,7 +165,7 @@ int wledDiscover(std::vector<WledDeviceInfo>& results, uint32_t timeoutMs) {
     uint16_t port;
   };
   static const int MAX_DEVICES = 20;
-  MdnsDevice found[MAX_DEVICES];
+  std::vector<MdnsDevice> found(MAX_DEVICES);  // too large for the stack of the web server
   int foundCount = 0;
 
   for (int pass = 0; pass < NUM_PASSES; pass++) {
